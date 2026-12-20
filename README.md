@@ -1,8 +1,8 @@
-# LaserBridge
+# LaserBridge 1.0.0
 
 A small, independent CUPS backend for the HP LaserJet 1018 USB printer on modern Linux. It handles device identification, firmware loading and transfer of already-rendered print data. It uses existing Foomatic/foo2zjs filters; it is not a replacement for them.
 
-**Status:** experimental, community-maintained. The original backend was used on CachyOS with CUPS 2.4.x and an HP LaserJet 1018 (USB VID:PID `03f0:4117`). Other models and distributions have not been validated. No affiliation with HP or OpenPrinting.
+**Status:** experimental, open source. The original backend was used on CachyOS with CUPS 2.4.x and an HP LaserJet 1018 (USB VID:PID `03f0:4117`). Other models and distributions have not been validated. No affiliation with HP or OpenPrinting.
 
 ## Requirements
 
@@ -79,3 +79,14 @@ If replacing a previous installation, restore your backup instead. Other CUPS qu
 ## License
 
 The LaserBridge source code and project documentation are released under the MIT license. HP firmware, CUPS, Foomatic and foo2zjs are separate components governed by their own licenses.
+
+## Version 1.0.0 tools
+
+- [Türkçe rehber](docs/README.tr.md)
+- `sudo bash tools/install.sh`: checks dependencies and installs the root-only backend; it does not replace different code without `--replace`. It does not create a queue.
+- `bash tools/diagnose.sh`: read-only, limited diagnostics to stdout.
+- `sudo bash tools/uninstall.sh`: removes only an identical installed backend. For a package-managed installation use the package manager instead.
+- `makepkg -si`: optional Arch package from the repository root; requires the separate foo2zjs dependency (or a package providing it), its PPD and legitimate firmware. It does not install firmware or configure CUPS.
+- `bash tools/test.sh`: offline regression suite.
+- [Test guide](docs/TESTING.md) — offline tests and physical acceptance checklist.
+- [Changelog](CHANGELOG.md)

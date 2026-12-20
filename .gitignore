@@ -6,3 +6,12 @@
 *.env
 .env*
 __pycache__/
+reports/
+hesaplar/
+*.img
+*.tar.gz
+*.pkg.tar.*
+src/
+pkg/
+*.o
+*.pyc
