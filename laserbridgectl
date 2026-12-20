@@ -1,0 +1,170 @@
+#!/usr/bin/python3 -I
+"""Local CUPS queue inspection. The optional pycups binding is loaded on demand."""
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import sys
+from dataclasses import dataclass
+
+SERVER = "/run/cups/cups.sock"
+QUEUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+# CUPS_PRINTER_CLASS, REMOTE, IMPLICIT and DISCOVERED (cups/cups.h).
+NONLOCAL = 1 | 2 | 0x10000 | 0x1000000
+
+
+class Refused(Exception):
+    """Only pass constant reason codes here, never strings from CUPS."""
+
+
+def require(condition, reason="invalid_inventory"):
+    if not condition:
+        raise Refused(reason)
+
+
+def report(action, state, blockers=(), changes=(), **details):
+    return dict(schema_version=1, action=action, state=state, blockers=list(blockers),
+                changes=list(changes), requires_privilege=False, **details)
+
+
+@dataclass(frozen=True)
+class Queue:
+    name: str
+    local: bool
+    laserbridge: bool
+    shared: bool
+    policy: str
+    grouped: bool
+    uuid: str
+    model: str
+
+
+def local_connection():
+    try:
+        import cups
+    except ImportError:
+        raise Refused("pycups_unavailable") from None
+    cups.setPasswordCB2(lambda *_: None)
+    cups.setServer(SERVER)
+    return cups.Connection(host=SERVER)
+
+
+def inventory(conn):
+    printers = conn.getPrinters()
+    groups = conn.getClasses()
+    require(type(printers) is dict and type(groups) is dict)
+    require(len(printers) + len(groups) <= 128)
+    names = [*printers, *groups]
+    require(all(type(n) is str and QUEUE.fullmatch(n) for n in names))
+    require(len({n.lower() for n in names}) == len(names), "ambiguous_destination")
+    members = set()
+    for group in groups.values():
+        require(type(group) is list and len(group) <= 128)
+        for name in group:
+            require(type(name) is str and name in printers)
+            members.add(name)
+
+    result = []
+    fields = ["printer-name", "printer-type", "device-uri", "printer-is-shared",
+              "printer-op-policy", "printer-uuid", "printer-make-and-model"]
+    for name in sorted(printers):
+        attrs = conn.getPrinterAttributes(name=name, requested_attributes=fields)
+        require(type(attrs) is dict and attrs.get("printer-name") == name)
+        flags = attrs.get("printer-type")
+        shared = attrs.get("printer-is-shared")
+        policy = attrs.get("printer-op-policy")
+        uri = attrs.get("device-uri")
+        uuid = attrs.get("printer-uuid")
+        model = attrs.get("printer-make-and-model")
+        require(type(flags) is int and 0 <= flags <= 0xffffffff)
+        require(type(shared) is bool and type(policy) is str and QUEUE.fullmatch(policy))
+        require(type(uri) is str and 0 < len(uri) <= 2048)
+        require(type(uuid) is str and 0 < len(uuid) <= 128)
+        require(type(model) is str and 0 < len(model) <= 256)
+        result.append(Queue(name, not flags & NONLOCAL, uri == "laserbridge:/1018",
+                            shared, policy, name in members, uuid, model))
+    return tuple(result)
+
+
+def selected(queues, name):
+    for queue in queues:
+        if queue.name == name:
+            return queue
+    raise Refused("queue_not_found")
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Refused("invalid_arguments")
+
+
+def parse(argv):
+    parser = Parser(allow_abbrev=False)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in ("inspect", "status"):
+        cmd = commands.add_parser(action, allow_abbrev=False)
+        cmd.add_argument("--queue", required=action == "status", action="append")
+    args = parser.parse_args(argv)
+    if args.queue is not None:
+        require(len(args.queue) == 1 and QUEUE.fullmatch(args.queue[0]), "invalid_queue")
+        args.queue = args.queue[0]
+    return args
+
+
+def execute(args, connect):
+    queues = inventory(connect())
+    info = dict(queue_count=len(queues), shared_count=sum(q.shared for q in queues))
+    if args.queue is not None:
+        q = selected(queues, args.queue)
+        info.update(local=q.local, laserbridge=q.laserbridge, shared=q.shared,
+                    class_member=q.grouped)
+    return report(args.action, "inspected", **info)
+
+
+def bounded(args, connect=local_connection, timeout=8):
+    """Limit blocking libcups calls even when the C extension holds the GIL."""
+    parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with parent, child:
+        pid = os.fork()
+        if not pid:
+            parent.close()
+            try:
+                with open(os.devnull, "r+b") as null:
+                    for fd in range(3):
+                        os.dup2(null.fileno(), fd)
+                os.environ.clear()
+                os.environ.update(PATH="/usr/bin", LC_ALL="C", HOME="/nonexistent")
+                try:
+                    response = execute(args, connect)
+                except Refused as exc:
+                    response = report(args.action, "blocked", [str(exc)])
+                except Exception:
+                    response = report(args.action, "blocked", ["scheduler_unavailable"])
+                child.sendall(json.dumps(response).encode())
+            finally:
+                os._exit(0)
+        child.close()
+        parent.settimeout(timeout)
+        try:
+            data = parent.recv(8192)
+            return json.loads(data)
+        except (OSError, ValueError):
+            os.kill(pid, signal.SIGKILL)
+            return report(args.action, "blocked", ["worker_failed_or_timed_out"])
+        finally:
+            os.waitpid(pid, 0)
+
+
+def main(argv):
+    try:
+        response = bounded(parse(argv))
+    except Refused as exc:
+        response = report("invalid", "blocked", [str(exc)])
+    print(json.dumps(response, sort_keys=True))
+    return 2 if response["blockers"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
