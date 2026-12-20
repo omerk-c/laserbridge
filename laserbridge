@@ -1,0 +1,88 @@
+#!/bin/bash
+set -u
+export LC_ALL=C
+export PATH=/usr/bin:/usr/sbin
+
+FW=/usr/lib/firmware/hp/sihp1018.dl
+
+fail() {
+    echo "ERROR: LaserBridge: $*" >&2
+    exit 4
+}
+
+if [ "$#" -eq 0 ]; then
+    echo 'direct laserbridge:/1018 "HP LaserJet 1018" "HP LaserJet 1018 (LaserBridge)"'
+    exit 0
+fi
+
+[ "$#" -eq 5 ] || [ "$#" -eq 6 ] || exit 1
+
+modprobe usblp || fail "Kernel module error"
+
+DEV=""
+
+for node in /dev/usb/lp*; do
+    [ -c "$node" ] || continue
+
+    path=$(udevadm info -q path -n "$node") || continue
+    path="/sys$path"
+
+    while [[ "$path" == /sys/* ]]; do
+        if [ -r "$path/idVendor" ] &&
+           [ -r "$path/idProduct" ]; then
+
+            if [ "$(cat "$path/idVendor")" = 03f0 ] &&
+               [ "$(cat "$path/idProduct")" = 4117 ]; then
+                DEV="$node"
+            fi
+            break
+        fi
+        path=$(dirname "$path")
+    done
+
+    [ -n "$DEV" ] && break
+done
+
+if [ -z "$DEV" ]; then
+    echo "INFO: Waiting for HP LaserJet 1018" >&2
+    exit 6
+fi
+
+ID=$(timeout -k 2s 15s usb_printerid "$DEV") \
+    || fail "USB communication failed"
+
+[[ "$ID" == *"HP LaserJet 1018"* ]] \
+    || fail "Wrong printer"
+
+if [[ "$ID" != *"FWVER:"* ]]; then
+    echo "INFO: Loading firmware" >&2
+
+    [ -s "$FW" ] || fail "Firmware missing"
+
+    timeout -k 3s 30s dd if="$FW" of="$DEV" \
+        conv=nocreat status=none \
+        || fail "Firmware transfer failed"
+
+    sleep 10
+
+    ID=$(timeout -k 2s 15s usb_printerid "$DEV") \
+        || fail "Firmware verification failed"
+
+    [[ "$ID" == *"FWVER:"* ]] \
+        || fail "Firmware not loaded"
+fi
+
+echo "INFO: LaserBridge printing" >&2
+
+if [ "$#" -eq 6 ]; then
+    timeout -k 3s 300s dd if="$6" of="$DEV" \
+        conv=nocreat status=none \
+        || fail "Print transfer failed"
+else
+    timeout -k 3s 300s dd of="$DEV" \
+        conv=nocreat status=none \
+        || fail "Print transfer failed"
+fi
+
+echo "INFO: LaserBridge transfer completed" >&2
+exit 0

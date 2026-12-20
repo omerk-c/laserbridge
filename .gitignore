@@ -1,0 +1,8 @@
+*.dl
+*.fw
+*.ppd
+*.log
+*.pdf
+*.env
+.env*
+__pycache__/
