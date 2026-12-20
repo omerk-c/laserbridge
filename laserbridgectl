@@ -1,15 +1,21 @@
 #!/usr/bin/python3 -I
-"""Local CUPS queue inspection. The optional pycups binding is loaded on demand."""
+"""Inspect and plan local CUPS sharing. Only isolated staging is writable."""
 import argparse
+import fcntl
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 
 SERVER = "/run/cups/cups.sock"
 QUEUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
@@ -28,7 +34,8 @@ def require(condition, reason="invalid_inventory"):
 
 def report(action, state, blockers=(), changes=(), **details):
     return dict(schema_version=1, action=action, state=state, blockers=list(blockers),
-                changes=list(changes), requires_privilege=False, **details)
+                changes=list(changes), requires_privilege=action in ("apply", "rollback"),
+                **details)
 
 
 @dataclass(frozen=True)
@@ -41,6 +48,9 @@ class Queue:
     grouped: bool
     uuid: str
     model: str
+    revision: int
+    version: str
+    device_digest: str
 
 
 def local_connection():
@@ -70,7 +80,8 @@ def inventory(conn):
 
     result = []
     fields = ["printer-name", "printer-type", "device-uri", "printer-is-shared",
-              "printer-op-policy", "printer-uuid", "printer-make-and-model"]
+              "printer-op-policy", "printer-uuid", "printer-make-and-model",
+              "printer-config-change-time", "cups-version"]
     for name in sorted(printers):
         attrs = conn.getPrinterAttributes(name=name, requested_attributes=fields)
         require(type(attrs) is dict and attrs.get("printer-name") == name)
@@ -80,13 +91,18 @@ def inventory(conn):
         uri = attrs.get("device-uri")
         uuid = attrs.get("printer-uuid")
         model = attrs.get("printer-make-and-model")
+        revision = attrs.get("printer-config-change-time")
+        version = attrs.get("cups-version", "")
         require(type(flags) is int and 0 <= flags <= 0xffffffff)
         require(type(shared) is bool and type(policy) is str and QUEUE.fullmatch(policy))
         require(type(uri) is str and 0 < len(uri) <= 2048)
         require(type(uuid) is str and 0 < len(uuid) <= 128)
         require(type(model) is str and 0 < len(model) <= 256)
+        require(type(revision) is int and revision >= 0)
+        require(type(version) is str and len(version) <= 64)
         result.append(Queue(name, not flags & NONLOCAL, uri == "laserbridge:/1018",
-                            shared, policy, name in members, uuid, model))
+                            shared, policy, name in members, uuid, model, revision,
+                            version, digest(uri)))
     return tuple(result)
 
 
@@ -174,7 +190,10 @@ def plan(intent, queues, link=local_link):
     issues = []
     if not target.local or not target.laserbridge or target.grouped:
         issues.append("unsupported_destination")
-    if "1018" not in target.model or "foo2zjs" not in target.model.lower():
+    if target.version != "2.4.21":
+        issues.append("untested_scheduler")
+    if not re.fullmatch(r"HP LaserJet 1018 Foomatic/foo2zjs-z1( \(recommended\))?",
+                        target.model, re.ASCII | re.IGNORECASE):
         issues.append("filter_unverified")
     if any(q != target and (q.shared or q.laserbridge or q.uuid == target.uuid) for q in queues):
         issues.append("conflicting_queue")
@@ -197,6 +216,200 @@ def plan(intent, queues, link=local_link):
                   stage_only=intent.stage_only, network_activation=False)
 
 
+DIGEST = re.compile("[0-9a-f]{64}")
+JOURNAL = "transaction.json"
+# A deliberately narrow lab profile. Never install or rewrite scheduler files.
+LOCAL_CONFIG = b"""Listen /run/cups/cups.sock
+Browsing Off
+BrowseLocalProtocols none
+DefaultShared No
+WebInterface No
+LogLevel warn
+"""
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return hashlib.sha256(encoded(value)).hexdigest()
+
+
+@contextmanager
+def directory(*parts):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in parts:
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            meta = os.fstat(fd)
+            require(meta.st_uid == os.geteuid() and not meta.st_mode & 0o022,
+                    "unsafe_directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_private(folder, name, journal=False):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                and meta.st_uid == os.geteuid() and not meta.st_mode & 0o022
+                and (not journal or stat.S_IMODE(meta.st_mode) == 0o600), "unsafe_file")
+        data = stream.read(65537)
+        require(len(data) <= 65536, "oversized_file")
+        return data, (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_gid, meta.st_ctime_ns)
+
+
+@contextmanager
+def journal_lock():
+    with directory("var", "lib", "laserbridge") as folder:
+        require(stat.S_IMODE(os.fstat(folder).st_mode) == 0o700, "unsafe_directory")
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("transaction_busy") from None
+        yield folder
+
+
+def load_record(folder):
+    try:
+        data, _ = read_private(folder, JOURNAL, journal=True)
+    except FileNotFoundError:
+        return None
+    try:
+        record = json.loads(data)
+        require(encoded(record) == data and set(record) == {
+            "id", "queue", "phase", "before", "current", "intent"}, "invalid_journal")
+        require(QUEUE.fullmatch(record["queue"]) and record["phase"] in
+                ("applying", "staged", "restoring", "restored")
+                and all(DIGEST.fullmatch(record[k]) for k in
+                        ("id", "before", "current", "intent")), "invalid_journal")
+        return record
+    except (ValueError, TypeError, RecursionError):
+        raise Refused("invalid_journal") from None
+
+
+def save_record(folder, previous, record):
+    tmp = ".pending-" + secrets.token_hex(16)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(fd, 0o600)
+            stream.write(encoded(record))
+            stream.flush()
+            os.fsync(fd)
+        require(load_record(folder) == previous, "journal_changed")
+        os.replace(tmp, JOURNAL, src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=folder)
+        except FileNotFoundError:
+            pass
+
+
+def scheduler_identity():
+    """Reject inherited network sockets as well as configured listeners."""
+    with directory("run", "cups") as folder:
+        node = os.stat("cups.sock", dir_fd=folder, follow_symlinks=False)
+        require(stat.S_ISSOCK(node.st_mode) and node.st_uid == os.geteuid(), "unsafe_socket")
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.connect(SERVER)
+        pid, uid, _ = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        require(pid > 0 and uid == os.geteuid(), "unsafe_peer")
+        # Sample descriptors before the socket table. The scheduler may accept
+        # our probe between reads, adding a new Unix socket in the meantime.
+        path = f"/proc/{pid}/fd"
+        sockets = {os.readlink(f"{path}/{n}") for n in os.listdir(path)}
+        sockets = {s for s in sockets if s.startswith("socket:")}
+        with open(f"/proc/{pid}/net/unix", encoding="ascii", errors="replace") as table:
+            rows = [line.split() for line in table if line.strip().endswith(" " + SERVER)]
+        allowed = {f"socket:[{r[6]}]" for r in rows if len(r) == 8 and r[7] == SERVER}
+        listeners = {f"socket:[{r[6]}]" for r in rows if r[3] == "00010000"}
+        require(len(listeners) == 1 and listeners <= sockets <= allowed, "listener_unverified")
+        return pid, node.st_ino
+
+
+def preflight(conn):
+    with directory("etc", "cups") as folder:
+        config, meta = read_private(folder, "cupsd.conf")
+        require(config == LOCAL_CONFIG, "unsupported_configuration")
+        files, file_meta = read_private(folder, "cups-files.conf")
+    peer = scheduler_identity()
+    require(conn.getJobs(which_jobs="not-completed", limit=1,
+                         requested_attributes=["job-id"]) == {}, "jobs_pending")
+    return digest([meta, file_meta, peer, hashlib.sha256(files).hexdigest()])
+
+
+def snapshot(conn):
+    profile = preflight(conn)
+    queues = inventory(conn)
+    require(queues and all(q.version == "2.4.21" for q in queues), "untested_scheduler")
+    return profile, queues, digest([profile, [asdict(q) for q in queues]])
+
+
+def transact(args, conn, folder):
+    """One journal slot, one owned change (false -> true), no scheduler file edits."""
+    old = load_record(folder)
+    profile, queues, current = snapshot(conn)
+    apply = args.action == "apply"
+    if old and old["phase"] in ("applying", "restoring"):
+        raise Refused("recovery_required")
+    if apply:
+        intent = args.intent
+        scope = digest([asdict(intent), local_link(intent)])
+        if old and old["phase"] == "staged":
+            require(old["intent"] == scope and old["current"] == current, "state_changed")
+            require(args.dry_run or old["id"] == args.transaction, "stale_transaction")
+            return report("apply", "unchanged", transaction=old["id"])
+        preview = plan(intent, queues, local_link)
+        blockers = [b for b in preview["blockers"] if b != "privileged_preflight_required"]
+        if blockers:
+            return report("apply", "blocked", blockers)
+        identifier = digest(["stage-v1", scope, current, old and old["id"]])
+        record = dict(id=identifier, queue=intent.queue, before=current, current=current,
+                      intent=scope, phase="applying")
+    else:
+        require(old and old["id"] == args.transaction, "unknown_transaction")
+        require(old["current"] == current, "state_changed")
+        if old["phase"] == "restored":
+            return report("rollback", "unchanged", transaction=old["id"])
+        record = dict(old, phase="restoring")
+
+    target = selected(queues, record["queue"])
+    require(target.shared != apply, "state_changed")
+    changes = [dict(attribute="printer-is-shared", before=target.shared, after=apply)]
+    if args.dry_run:
+        return report(args.action, "preview", changes=changes,
+                      transaction=record["id"], network_activation=False)
+    require(args.transaction == record["id"], "stale_transaction")
+    require(snapshot(conn)[2] == current, "state_changed")
+    if apply:
+        require(digest([asdict(intent), local_link(intent)]) == scope, "interface_changed")
+    save_record(folder, old, record)
+    try:
+        require(snapshot(conn)[2] == current, "state_changed")
+        conn.setPrinterShared(target.name, apply)
+        new_profile, updated, after = snapshot(conn)
+        actual = selected(updated, target.name)
+        expected = replace(target, shared=apply, revision=actual.revision)
+        require(profile == new_profile and updated == tuple(
+            expected if q == target else q for q in queues), "state_changed")
+        done = dict(record, current=after, phase="staged" if apply else "restored")
+        save_record(folder, record, done)
+    except Exception:
+        # An IPP error can arrive after the scheduler has committed the change.
+        raise Refused("recovery_required") from None
+    return report(args.action, done["phase"], changes=changes,
+                  transaction=record["id"], network_activation=False)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Refused("invalid_arguments")
@@ -205,27 +418,52 @@ class Parser(argparse.ArgumentParser):
 def parse(argv):
     parser = Parser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inspect", "status", "plan"):
+    for action in ("inspect", "status", "plan", "apply", "rollback"):
         cmd = commands.add_parser(action, allow_abbrev=False)
+        if action in ("apply", "rollback"):
+            cmd.add_argument("--dry-run", action="count", default=0)
+            cmd.add_argument("--maintenance", action="count", default=0)
+            cmd.add_argument("--transaction", action="append")
+        if action == "rollback":
+            continue
         cmd.add_argument("--queue", required=action != "inspect", action="append")
-        if action == "plan":
+        if action in ("plan", "apply"):
             for key in ("interface", "address", "subnet", "discovery"):
                 cmd.add_argument("--" + key, required=True, action="append")
             cmd.add_argument("--stage-only", action="count", default=0)
     args = parser.parse_args(argv)
+    if args.action in ("apply", "rollback"):
+        require(args.dry_run + args.maintenance == 1, "choose_preview_or_maintenance")
+        if args.action == "rollback" or args.maintenance:
+            require(args.transaction and len(args.transaction) == 1
+                    and DIGEST.fullmatch(args.transaction[0]), "invalid_transaction")
+            args.transaction = args.transaction[0]
+        else:
+            require(args.transaction is None, "invalid_transaction")
+        if args.action == "rollback":
+            return args
     if args.queue is not None:
         require(len(args.queue) == 1 and QUEUE.fullmatch(args.queue[0]), "invalid_queue")
         args.queue = args.queue[0]
-    if args.action == "plan":
+    if args.action in ("plan", "apply"):
         values = (args.interface, args.address, args.subnet, args.discovery)
         require(all(len(x) == 1 for x in values) and args.stage_only <= 1
                 and args.discovery[0] in ("off", "on"), "invalid_arguments")
         args.intent = Intent(args.queue, *(x[0] for x in values), bool(args.stage_only))
         args.intent.validate()
+        require(args.action != "apply" or args.stage_only, "network_activation_disabled")
     return args
 
 
 def execute(args, connect):
+    if args.action in ("apply", "rollback"):
+        require(os.geteuid() == 0, "administrator_required")
+        try:
+            with journal_lock() as folder:
+                scheduler_identity()
+                return transact(args, connect(), folder)
+        except OSError:
+            raise Refused("preflight_or_storage_failure") from None
     queues = inventory(connect())
     if args.action == "plan":
         return plan(args.intent, queues)
@@ -266,6 +504,8 @@ def bounded(args, connect=local_connection, timeout=8):
             return json.loads(data)
         except (OSError, ValueError):
             os.kill(pid, signal.SIGKILL)
+            if args.action in ("apply", "rollback") and args.maintenance:
+                return report(args.action, "blocked", ["recovery_required"])
             return report(args.action, "blocked", ["worker_failed_or_timed_out"])
         finally:
             os.waitpid(pid, 0)

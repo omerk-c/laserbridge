@@ -87,6 +87,13 @@ The LaserBridge source code and project documentation are released under the MIT
 - `bash tools/diagnose.sh`: read-only, limited diagnostics to stdout.
 - `sudo bash tools/uninstall.sh`: removes only an identical installed backend. For a package-managed installation use the package manager instead.
 - `makepkg -si`: optional Arch package from the repository root; requires the separate foo2zjs dependency (or a package providing it), its PPD and legitimate firmware. It does not install firmware or configure CUPS.
-- `bash tools/test.sh`: offline regression suite.
+- `python3 -B -m unittest discover -s tests -v`: offline regression suite.
+- `bash tools/test.sh` also runs diagnostics that query USB and CUPS. Use a disposable environment for isolation.
 - [Test guide](docs/TESTING.md) — offline tests and physical acceptance checklist.
 - [Changelog](CHANGELOG.md)
+
+## Experimental network controller
+
+The [controller guide](docs/controller.md) covers read-only queue inspection,
+sharing plans and reversible staging in a disconnected CUPS lab. Network
+activation is disabled. The controller is separate from the 1.0.0 installer.

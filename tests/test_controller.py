@@ -19,7 +19,8 @@ loader.exec_module(ctl)
 def printer(name):
     return {"printer-name": name, "printer-type": 0, "printer-is-shared": False,
             "printer-op-policy": "default", "device-uri": "laserbridge:/1018",
-            "printer-uuid": "urn:uuid:" + name,
+            "printer-uuid": "urn:uuid:" + name, "printer-config-change-time": 1,
+            "cups-version": "2.4.21",
             "printer-make-and-model": "HP LaserJet 1018 Foomatic/foo2zjs-z1"}
 
 
