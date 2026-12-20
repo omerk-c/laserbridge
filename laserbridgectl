@@ -1,11 +1,13 @@
 #!/usr/bin/python3 -I
 """Local CUPS queue inspection. The optional pycups binding is loaded on demand."""
 import argparse
+import ipaddress
 import json
 import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -95,6 +97,106 @@ def selected(queues, name):
     raise Refused("queue_not_found")
 
 
+PRIVATE = tuple(map(ipaddress.ip_network, (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+
+
+@dataclass(frozen=True)
+class Intent:
+    queue: str
+    interface: str
+    address: str
+    subnet: str
+    discovery: str
+    stage_only: bool
+
+    def validate(self):
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", self.interface)
+                and self.interface != "lo", "invalid_interface")
+        try:
+            addr = ipaddress.ip_address(self.address)
+            net = ipaddress.ip_network(self.subnet, strict=True)
+        except ValueError:
+            raise Refused("invalid_network") from None
+        require(str(addr) == self.address and str(net) == self.subnet
+                and "%" not in self.address + self.subnet
+                and addr in net and addr != net.network_address
+                and (addr.version == 6 or addr != net.broadcast_address)
+                and any(net.version == p.version and net.subnet_of(p) for p in PRIVATE),
+                "invalid_network")
+        require(not self.stage_only or self.discovery == "off", "discovery_not_allowed")
+        return net.version
+
+
+def verify_link(intent, index, rows):
+    """Bind one explicit family and prefix to one directly connected link."""
+    family = intent.validate()
+    require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict,
+            "interface_unverified")
+    link = rows[0]
+    flags = link.get("flags")
+    require(link.get("ifname") == intent.interface and link.get("ifindex") == index
+            and type(flags) is list and "UP" in flags and "LOOPBACK" not in flags
+            and "POINTOPOINT" not in flags and link.get("operstate") == "UP"
+            and type(link.get("addr_info")) is list, "interface_unverified")
+    for entry in link["addr_info"]:
+        if type(entry) is not dict or entry.get("local") != intent.address:
+            continue
+        prefix = entry.get("prefixlen")
+        require(type(prefix) is int and 0 < prefix <= (32 if family == 4 else 128)
+                and entry.get("scope") == "global"
+                and entry.get("family") == ("inet" if family == 4 else "inet6")
+                and not any(entry.get(k) for k in ("tentative", "dadfailed", "deprecated")),
+                "address_unverified")
+        link_net = ipaddress.ip_interface(f"{intent.address}/{prefix}").network
+        require(ipaddress.ip_network(intent.subnet).subnet_of(link_net), "subnet_too_wide")
+        return index, prefix
+    raise Refused("address_unverified")
+
+
+def local_link(intent):
+    intent.validate()
+    try:
+        index = socket.if_nametoindex(intent.interface)
+        output = subprocess.run(
+            ["/usr/bin/ip", "-j", "address", "show", "dev", intent.interface],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=2, check=True, env={"LC_ALL": "C"})
+        require(len(output.stdout) <= 65536, "interface_unverified")
+        return verify_link(intent, index, json.loads(output.stdout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused("interface_unverified") from None
+
+
+def plan(intent, queues, link=local_link):
+    family = intent.validate()
+    target = selected(queues, intent.queue)
+    issues = []
+    if not target.local or not target.laserbridge or target.grouped:
+        issues.append("unsupported_destination")
+    if "1018" not in target.model or "foo2zjs" not in target.model.lower():
+        issues.append("filter_unverified")
+    if any(q != target and (q.shared or q.laserbridge or q.uuid == target.uuid) for q in queues):
+        issues.append("conflicting_queue")
+    if target.shared:
+        issues.append("already_shared_unmanaged")
+    try:
+        link(intent)
+    except Refused as exc:
+        issues.append(str(exc))
+    if intent.stage_only:
+        issues.append("privileged_preflight_required")
+    else:
+        issues.extend(["device_identity_unresolved", "ingress_unverified",
+                       "ipps_policy_unverified"])
+        if intent.discovery == "on":
+            issues.append("discovery_unverified")
+    changes = [] if target.shared else [
+        {"attribute": "printer-is-shared", "before": False, "after": True}]
+    return report("plan", "blocked", issues, changes, address_family=family,
+                  stage_only=intent.stage_only, network_activation=False)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Refused("invalid_arguments")
@@ -103,18 +205,30 @@ class Parser(argparse.ArgumentParser):
 def parse(argv):
     parser = Parser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inspect", "status"):
+    for action in ("inspect", "status", "plan"):
         cmd = commands.add_parser(action, allow_abbrev=False)
-        cmd.add_argument("--queue", required=action == "status", action="append")
+        cmd.add_argument("--queue", required=action != "inspect", action="append")
+        if action == "plan":
+            for key in ("interface", "address", "subnet", "discovery"):
+                cmd.add_argument("--" + key, required=True, action="append")
+            cmd.add_argument("--stage-only", action="count", default=0)
     args = parser.parse_args(argv)
     if args.queue is not None:
         require(len(args.queue) == 1 and QUEUE.fullmatch(args.queue[0]), "invalid_queue")
         args.queue = args.queue[0]
+    if args.action == "plan":
+        values = (args.interface, args.address, args.subnet, args.discovery)
+        require(all(len(x) == 1 for x in values) and args.stage_only <= 1
+                and args.discovery[0] in ("off", "on"), "invalid_arguments")
+        args.intent = Intent(args.queue, *(x[0] for x in values), bool(args.stage_only))
+        args.intent.validate()
     return args
 
 
 def execute(args, connect):
     queues = inventory(connect())
+    if args.action == "plan":
+        return plan(args.intent, queues)
     info = dict(queue_count=len(queues), shared_count=sum(q.shared for q in queues))
     if args.queue is not None:
         q = selected(queues, args.queue)
