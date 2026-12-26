@@ -164,6 +164,41 @@ class Transactions(unittest.TestCase):
         self.conn.setPrinterShared.assert_not_called()
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_final_journal_replace_failure(self):
+        identifier = self.preview()
+        replace = os.replace
+
+        def fail_after_ipp(*args, **kwargs):
+            if self.unit["printer-is-shared"]:
+                raise OSError("synthetic storage failure")
+            replace(*args, **kwargs)
+
+        with patch.object(ctl.os, "replace", side_effect=fail_after_ipp):
+            with self.assertRaisesRegex(ctl.Refused, "recovery_required"):
+                self.apply(identifier)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+        self.assertEqual(ctl.load_record(self.folder)["phase"], "applying")
+        for action in (self.rollback, self.apply):
+            with self.assertRaisesRegex(ctl.Refused, "recovery_required"):
+                action(identifier)
+        self.conn.setPrinterShared.assert_called_once()
+
+    def test_external_journal_edit_during_prepare(self):
+        identifier = self.preview()
+        self.apply(identifier)
+        external = dict(ctl.load_record(self.folder), id="b" * 64)
+
+        def change_record(fd):
+            self.path.write_bytes(ctl.encoded(external))
+
+        with patch.object(ctl.os, "fsync", side_effect=change_record):
+            with self.assertRaisesRegex(ctl.Refused, "journal_changed"):
+                self.rollback(identifier)
+        self.assertEqual(ctl.load_record(self.folder), external)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+        self.assertTrue(self.unit["printer-is-shared"])
+        self.conn.setPrinterShared.assert_called_once()
+
     def test_unsafe_storage(self):
         file = self.root / "outside"
         file.write_bytes(b"initial")

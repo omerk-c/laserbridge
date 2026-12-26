@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-for file in laserbridge tools/*.sh PKGBUILD; do bash -n "$file"; done
-python3 -m unittest discover -s tests -v
+for file in laserbridge tools/*.sh tests/*.sh tests/net03/*.sh PKGBUILD; do bash -n "$file"; done
+python3 -IB -c 'import ast, pathlib; ast.parse(pathlib.Path("tests/net03/client.py").read_text())'
+python3 -B -m unittest discover -s tests -v
 if command -v gs >/dev/null; then
   gs -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=nullpage tests/a4-test.ps
 else
@@ -10,4 +11,4 @@ else
 fi
 bash tools/install.sh --help
 bash tools/uninstall.sh --help
-bash tools/diagnose.sh
+bash tools/diagnose.sh --help
