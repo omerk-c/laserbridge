@@ -16,7 +16,10 @@ Install dependencies from your distribution's trusted package sources. On Arch-b
 
 ## Installation
 
-Read the backend before installing it: CUPS executes it with root privileges. The following commands assume the usual Arch/CachyOS CUPS backend directory. Adjust the directory if your distribution uses a different CUPS ServerBin.
+Read the backend before installing it. CUPS runs it with root privileges.
+For a new manual installation on Arch, first check [package ownership and
+dependencies](docs/package-validation.md). If a working installation already
+exists, preserve it and test changes on a separate disposable system.
 
 ```sh
 git clone https://github.com/omerk-c/laserbridge.git
@@ -26,10 +29,11 @@ command -v usb_printerid
 sudo test -s /usr/lib/firmware/hp/sihp1018.dl
 ```
 
-If the last two checks fail, install the missing dependencies before continuing. Back up an existing LaserBridge backend or queue configuration before replacing it.
+Stop if a prerequisite is missing or conflicts with the existing installation.
+Only proceed on a system where you intend to install and restart CUPS.
 
 ```sh
-sudo install -o root -g root -m 0700 laserbridge /usr/lib/cups/backend/laserbridge
+sudo bash tools/install.sh
 sudo systemctl enable --now cups.service
 sudo systemctl restart cups.service
 LC_ALL=C lpinfo -v
@@ -66,15 +70,16 @@ Discovery advertises the supported model even when unplugged. The backend assume
 
 ## Uninstallation
 
-Remove only the queue you created for this project and then its backend:
+For manual installations, confirm that no queue still needs the backend.
+Remove only a dedicated test queue that you created. The removal script
+leaves queues intact. Use the owning package manager for packaged files.
 
 ```sh
-sudo lpadmin -x LaserBridge1018
-sudo rm /usr/lib/cups/backend/laserbridge
+sudo bash tools/uninstall.sh
 sudo systemctl restart cups.service
 ```
 
-If replacing a previous installation, restore your backup instead. Other CUPS queues, firmware and driver packages are deliberately left untouched.
+Restore any prior installation from its verified backup during maintenance.
 
 ## License
 
@@ -86,7 +91,7 @@ The LaserBridge source code and project documentation are released under the MIT
 - `sudo bash tools/install.sh`: checks dependencies and installs the root-only backend; it does not replace different code without `--replace`. It does not create a queue.
 - `bash tools/diagnose.sh`: read-only, limited diagnostics to stdout.
 - `sudo bash tools/uninstall.sh`: removes only an identical installed backend. For a package-managed installation use the package manager instead.
-- `makepkg -si`: optional Arch package from the repository root; requires the separate foo2zjs dependency (or a package providing it), its PPD and legitimate firmware. It does not install firmware or configure CUPS.
+- [Arch package validation](docs/package-validation.md) covers dependency checks and the disposable installation and removal lab.
 - `python3 -B -m unittest discover -s tests -v`: offline regression suite.
 - `bash tools/test.sh` also runs diagnostics that query USB and CUPS. Use a disposable environment for isolation.
 - [Test guide](docs/TESTING.md) — offline tests and physical acceptance checklist.
