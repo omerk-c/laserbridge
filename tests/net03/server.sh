@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Internal entry point of net03_lab.sh. Require its private root and mounts.
+set -euo pipefail
+ulimit -c 0
+[[ -f /cups.pkg && ! -e /etc/passwd && -f /tests/net03/client.py && $(hostname) == printlab ]]
+umask 077
+cd /tmp
+ip link set lo up
+# Each client has only its own connected route. Give the denied client an
+# explicit route to the listening address so that its ACL test reaches CUPS.
+make_client() {
+    local iface=$1 prefix=$2 subnet6=$3 pid
+    unshare --net sleep 120 &
+    pid=$!
+    for _ in {1..50}; do
+        [[ $(readlink /proc/"$pid"/ns/net) != "$(readlink /proc/self/ns/net)" ]] && break
+        sleep .02
+    done
+    [[ $(readlink /proc/"$pid"/ns/net) != "$(readlink /proc/self/ns/net)" ]]
+    ip link add "$iface" type veth peer name peer0
+    ip link set peer0 netns "$pid"
+    ip address add "$prefix.1/24" dev "$iface"
+    ip link set "$iface" up
+    nsenter -n -t "$pid" ip address add "$prefix.2/24" dev peer0
+    nsenter -n -t "$pid" ip link set peer0 up
+    nsenter -n -t "$pid" ip route add 224.0.0.0/4 dev peer0
+    ip -6 address add "$subnet6::1/64" dev "$iface" nodad
+    nsenter -n -t "$pid" ip -6 address add "$subnet6::2/64" dev peer0 nodad
+    CLIENT_PID=$pid
+}
+make_client trusted0 192.0.2 fd03:1
+trusted=$CLIENT_PID
+make_client denied0 198.51.100 fd03:2
+denied=$CLIENT_PID
+nsenter -n -t "$denied" ip route add 192.0.2.1 via 198.51.100.1
+nsenter -n -t "$denied" ip -6 route add fd03:1::1 via fd03:2::1 dev peer0
+mkdir -p /etc/cups/{ppd,ssl} /etc/avahi /run/{dbus,avahi-daemon,cups} /var/{cache/cups,spool/cups/tmp,log/cups} /tmp/bin/{backend,filter}
+printf 'root:x:0:0::/tmp:/bin/false\nlab:x:1000:1000::/tmp:/bin/false\n' >/etc/passwd
+printf 'root:x:0:\nlab:x:1000:\nlp:x:7:\nsys:x:3:\n' >/etc/group
+printf '127.0.0.1 localhost\n192.0.2.1 printlab.local\nfd03:1::1 printlab.local\n' >/etc/hosts
+printf 'printlab\n' >/etc/hostname
+printf "avahi:x:1000:1000::/tmp:/bin/false\n" >>/etc/passwd
+printf "avahi:x:1000:\n" >>/etc/group
+dbus-uuidgen --ensure=/etc/machine-id
+cat >/tmp/bus.conf <<'EOF'
+<busconfig><type>system</type><listen>unix:path=/run/dbus/system_bus_socket</listen>
+<policy context="default"><allow user="*"/><allow own="*"/><allow receive_sender="*"/><allow send_destination="*"/></policy></busconfig>
+EOF
+unshare --user --map-user=1000 --map-group=1000 dbus-daemon --config-file=/tmp/bus.conf --fork
+cat >/etc/avahi/lab.conf <<'EOF'
+[server]
+host-name=printlab
+domain-name=local
+allow-interfaces=trusted0
+use-ipv4=yes
+use-ipv6=no
+[publish]
+publish-workstation=no
+[reflector]
+enable-reflector=no
+EOF
+unshare --user --map-user=1000 --map-group=1000 avahi-daemon -f /etc/avahi/lab.conf --no-chroot --no-drop-root --no-proc-title >/tmp/avahi.log 2>&1 &
+avahi=$!
+# The namespace PID supervisor tears down both client namespaces and daemons.
+for _ in {1..80}; do
+    [[ -S /run/avahi-daemon/socket ]] && break
+    sleep .05
+done
+test -S /run/avahi-daemon/socket
+kill -0 "$avahi"
+bsdtar xf /cups.pkg usr/bin/cupsd
+chmod 700 usr/bin/cupsd
+cat >/tmp/req.cnf <<'EOF'
+[req]
+distinguished_name = dn
+[dn]
+EOF
+openssl req -config /tmp/req.cnf -new -x509 -newkey rsa:2048 -nodes -days 2 \
+    -subj /CN=FixtureCA -addext basicConstraints=critical,CA:TRUE \
+    -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash \
+    -keyout ca.key -out ca.crt >/tmp/cert.log 2>&1
+openssl req -config /tmp/req.cnf -new -newkey rsa:2048 -nodes -subj /CN=printlab.local \
+    -keyout /etc/cups/ssl/printlab.local.key \
+    -out leaf.csr >>/tmp/cert.log 2>&1
+cat >/tmp/leaf.cnf <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:printlab.local,IP:192.0.2.1,IP:fd03:1::1
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+EOF
+openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+    -days 1 -extfile /tmp/leaf.cnf -out /etc/cups/ssl/printlab.local.crt >>/tmp/cert.log 2>&1
+leaf=/etc/cups/ssl/printlab.local.crt
+openssl verify -CAfile ca.crt -verify_hostname printlab.local "$leaf" >/dev/null
+# Check expiry after the leaf lifetime, while the issuer is still valid.
+if openssl verify -CAfile ca.crt -attime "$(($(date +%s) + 129600))" "$leaf" >expiry.log 2>&1; then
+    exit 1
+fi
+grep -q 'error 10 at 0 depth' expiry.log
+echo 'PASS A14 offline certificate expiry check'
+cat >/etc/cups/cups-files.conf <<'EOF'
+User lab
+Group lab
+SystemGroup sys
+ServerBin /tmp/bin
+CreateSelfSignedCerts No
+ErrorLog stderr
+AccessLog /dev/null
+PageLog /dev/null
+EOF
+cat >/etc/cups/cupsd.conf <<'EOF'
+ServerName printlab.local
+DNSSDHostName printlab.local
+Listen /run/cups/cups.sock
+SSLListen 192.0.2.1:8631
+SSLListen [fd03:1::1]:8631
+LogLevel warn
+Browsing Yes
+BrowseLocalProtocols dnssd
+DefaultShared No
+WebInterface No
+<Location />
+Order allow,deny
+Allow from localhost
+</Location>
+<Location /printers/Unit>
+Encryption Required
+Order allow,deny
+Allow from localhost
+Allow from 192.0.2.0/24
+Allow from [fd03:1::]/64
+</Location>
+EOF
+for queue in Unit Other; do
+    cat >>/etc/cups/printers.conf <<EOF
+<Printer $queue>
+Info $queue
+DeviceURI fixture:/sink
+State Idle
+Accepting Yes
+Shared No
+</Printer>
+EOF
+done
+cat >/etc/cups/ppd/Unit.ppd <<'EOF'
+*PPD-Adobe: "4.3"
+*FormatVersion: "4.3"
+*FileVersion: "1"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PCFileName: "FIX.PPD"
+*Manufacturer: "Fixture"
+*Product: "(Fixture)"
+*ModelName: "Fixture"
+*NickName: "Fixture IPPS"
+*ShortNickName: "Fixture"
+*OpenUI *PageSize/Page Size: PickOne
+*DefaultPageSize: A4
+*PageSize A4/A4: ""
+*CloseUI: *PageSize
+*DefaultPaperDimension: A4
+*PaperDimension A4: "595 842"
+*DefaultImageableArea: A4
+*ImageableArea A4: "0 0 595 842"
+*cupsFilter: "application/postscript 0 fixture-filter"
+EOF
+cat >/tmp/bin/filter/fixture-filter <<'EOF'
+#!/bin/sh
+printf 'FILTERED\n'
+if [ "$#" -eq 6 ]; then cat "$6"; else cat; fi
+EOF
+cat >/tmp/bin/backend/fixture <<'EOF'
+#!/bin/sh
+if [ "$#" -eq 6 ]; then cat "$6"; else cat; fi >> /tmp/sink
+EOF
+chmod 755 /tmp/bin/{filter/fixture-filter,backend/fixture}
+# Run cupsd as the unprivileged owner inside its own user namespace.
+scheduler() { unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd "$@"; }
+ln -s /usr/lib/cups/daemon /tmp/bin/daemon
+scheduler -t >/tmp/syntax.log 2>&1 || { echo 'FAIL scheduler syntax'; exit 1; }
+scheduler -f >/tmp/scheduler.log 2>&1 &
+for _ in {1..80}; do [[ -S /run/cups/cups.sock ]] && break; sleep .05; done
+test -S /run/cups/cups.sock
+cat >/tmp/client.conf <<'EOF'
+Encryption Required
+TrustOnFirstUse No
+ValidateCerts Yes
+AllowAnyRoot No
+EOF
+client() {
+    nsenter -n -t "$1" bwrap --die-with-parent --ro-bind /usr /usr \
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+        --proc /proc --dev /dev --tmpfs /tmp --ro-bind /etc/hosts /etc/hosts \
+        --ro-bind /tmp/ca.crt /tmp/ca.crt --ro-bind /tmp/client.conf /etc/cups/client.conf \
+        --ro-bind /etc/cups/ssl/printlab.local.crt /etc/cups/ssl/printlab.local.crt \
+        --ro-bind /tests/net03 /tests/net03 --chdir /tmp --setenv HOME /tmp \
+        --setenv LASERBRIDGE_DISPOSABLE_CLIENT yes /usr/bin/python3 -IB /tests/net03/client.py "$2"
+}
+share() {
+    unshare --user --map-user=1000 --map-group=1000 python3 -IB - "$1" <<'PY'
+import cups, sys
+conn = cups.Connection(host="/run/cups/cups.sock")
+conn.setPrinterShared("Unit", sys.argv[1] == "on")
+assert conn.getPrinterAttributes(name="Unit")["printer-is-shared"] == (sys.argv[1] == "on")
+PY
+}
+client "$trusted" absent
+share on
+client "$trusted" discover
+client "$denied" absent
+client "$denied" denied
+test ! -e /tmp/sink
+raw_blocked=0
+for family in 4 6; do
+    client "$trusted" "print$family" | tee /tmp/result
+    if grep -q '^BLOCKED A06' /tmp/result; then
+        raw_blocked=1
+    fi
+    printf 'FILTERED\n%%!PS-Adobe-3.0\n%%%%Pages: 1\nshowpage\n' >> /tmp/expected
+    cmp -s /tmp/expected /tmp/sink
+    echo "PASS A06 IPv$family completed job and exact filtered output"
+done
+client "$trusted" access
+client "$trusted" goodbye >/tmp/observer.out &
+observer=$!
+for _ in {1..200}; do
+    grep -qx READY /tmp/observer.out && break
+    sleep .05
+done
+grep -qx READY /tmp/observer.out
+share off
+wait "$observer"
+grep -Fx "PASS A07 multicast withdrawal for the observed IPPS service" /tmp/observer.out
+client "$trusted" withdrawn
+if (( raw_blocked )); then
+    echo 'BLOCKED network release requires raw rejection'
+    if [[ ${1:-} == --require-raw-rejection ]]; then
+        exit 2
+    fi
+else
+    echo 'PASS raw format validation gate'
+fi

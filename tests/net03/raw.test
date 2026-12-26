@@ -1,0 +1,10 @@
+{
+    NAME "Check raw format policy before allowing network use"
+    OPERATION Validate-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR mimeMediaType document-format application/vnd.cups-raw
+    STATUS client-error-document-format-not-supported
+}
