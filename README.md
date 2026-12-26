@@ -97,3 +97,7 @@ The LaserBridge source code and project documentation are released under the MIT
 The [controller guide](docs/controller.md) covers read-only queue inspection,
 sharing plans and reversible staging in a disconnected CUPS lab. Network
 activation is disabled. The controller is separate from the 1.0.0 installer.
+
+The [IPPS and DNS-SD lab](docs/network-clients.md) exercises two isolated
+client networks with synthetic queues. The lab scheduler accepted raw
+format validation, which blocks network release.
