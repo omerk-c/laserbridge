@@ -1,0 +1,71 @@
+{
+    NAME "Read advertised capabilities"
+    OPERATION Get-Printer-Attributes
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR keyword requested-attributes uri-security-supported,printer-uri-supported,document-format-supported,operations-supported,media-supported,copies-supported
+    STATUS successful-ok
+    EXPECT uri-security-supported WITH-VALUE tls
+    EXPECT printer-uri-supported
+    EXPECT document-format-supported WITH-VALUE application/postscript
+    EXPECT operations-supported WITH-VALUE 2
+    EXPECT media-supported
+    EXPECT copies-supported
+}
+{
+    NAME "Reject unknown MIME"
+    OPERATION Validate-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR mimeMediaType document-format application/x-net03-unsupported
+    STATUS client-error-document-format-not-supported
+}
+{
+    NAME "Reject unknown MIME"
+    OPERATION Print-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR mimeMediaType document-format application/x-net03-unsupported
+    FILE $filename
+    STATUS client-error-document-format-not-supported
+}
+{
+    NAME "Validate synthetic PostScript"
+    OPERATION Validate-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR mimeMediaType document-format application/postscript
+    STATUS successful-ok
+}
+{
+    NAME "Submit synthetic PostScript"
+    OPERATION Print-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR mimeMediaType document-format application/postscript
+    FILE $filename
+    STATUS successful-ok
+    EXPECT job-id OF-TYPE integer
+}
+{
+    NAME "Observe completed state"
+    OPERATION Get-Job-Attributes
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR integer job-id $job-id
+    ATTR keyword requested-attributes job-state
+    STATUS successful-ok
+    EXPECT job-state WITH-VALUE 9 REPEAT-NO-MATCH REPEAT-LIMIT 8
+}
