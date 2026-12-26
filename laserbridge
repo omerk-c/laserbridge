@@ -17,30 +17,55 @@ fi
 
 [ "$#" -eq 5 ] || [ "$#" -eq 6 ] || exit 1
 
-modprobe usblp || fail "Kernel module error"
+modprobe usblp 2>/dev/null || fail "Kernel module error"
+
+# Keep the selected USB parent across the firmware wait. A reused device
+# node alone is insufficient evidence that the original target is present.
+usb_parent() {
+    local node=$1 path
+    [ -c "$node" ] && [ ! -L "$node" ] || return 1
+    path=$(udevadm info -q path -n "$node" 2>/dev/null) || return 1
+    path="/sys$path"
+    while [[ "$path" == /sys/* ]]; do
+        if [ -r "$path/idVendor" ] && [ -r "$path/idProduct" ]; then
+            [ "$(cat "$path/idVendor" 2>/dev/null)" = 03f0 ] &&
+                [ "$(cat "$path/idProduct" 2>/dev/null)" = 4117 ] || return 1
+            printf '%s\n' "$path"
+            return 0
+        fi
+        path=${path%/*}
+    done
+    return 1
+}
+
+verify_target() {
+    local current
+    current=$(usb_parent "$DEV") && [[ "$current" == "$parent" ]] \
+        || fail "USB target changed"
+}
+
+verify_model() {
+    # Accept the bare model or the IEEE 1284 model field. An unrelated
+    # description containing the model name is insufficient.
+    local field found=0
+    local key='^[[:blank:]]*(MDL|MODEL):[[:blank:]]*'
+    local model='^[[:blank:]]*HP LaserJet 1018[[:blank:]]*$'
+    while IFS= read -r field; do
+        if [[ "$field" =~ $key ]]; then
+            [[ "${field#*:}" =~ $model ]] || fail "Wrong printer"
+            found=1
+        elif [[ "$field" =~ $model ]]; then
+            found=1
+        fi
+    done <<< "${ID//;/$'\n'}"
+    (( found )) || fail "Wrong printer"
+}
 
 DEV=""
-
 for node in /dev/usb/lp*; do
-    [ -c "$node" ] || continue
-
-    path=$(udevadm info -q path -n "$node") || continue
-    path="/sys$path"
-
-    while [[ "$path" == /sys/* ]]; do
-        if [ -r "$path/idVendor" ] &&
-           [ -r "$path/idProduct" ]; then
-
-            if [ "$(cat "$path/idVendor")" = 03f0 ] &&
-               [ "$(cat "$path/idProduct")" = 4117 ]; then
-                DEV="$node"
-            fi
-            break
-        fi
-        path=$(dirname "$path")
-    done
-
-    [ -n "$DEV" ] && break
+    parent=$(usb_parent "$node") || continue
+    DEV="$node"
+    break
 done
 
 if [ -z "$DEV" ]; then
@@ -48,39 +73,42 @@ if [ -z "$DEV" ]; then
     exit 6
 fi
 
-ID=$(timeout -k 2s 15s usb_printerid "$DEV") \
+ID=$(timeout -k 2s 15s usb_printerid "$DEV" 2>/dev/null) \
     || fail "USB communication failed"
 
-[[ "$ID" == *"HP LaserJet 1018"* ]] \
-    || fail "Wrong printer"
+verify_model
 
 if [[ "$ID" != *"FWVER:"* ]]; then
     echo "INFO: Loading firmware" >&2
 
     [ -s "$FW" ] || fail "Firmware missing"
 
+    verify_target
     timeout -k 3s 30s dd if="$FW" of="$DEV" \
-        conv=nocreat status=none \
+        conv=nocreat status=none 2>/dev/null \
         || fail "Firmware transfer failed"
 
-    sleep 10
+    sleep 10 || fail "Firmware wait interrupted"
+    verify_target
 
-    ID=$(timeout -k 2s 15s usb_printerid "$DEV") \
+    ID=$(timeout -k 2s 15s usb_printerid "$DEV" 2>/dev/null) \
         || fail "Firmware verification failed"
 
+    verify_model
     [[ "$ID" == *"FWVER:"* ]] \
         || fail "Firmware not loaded"
 fi
 
+verify_target
 echo "INFO: LaserBridge printing" >&2
 
 if [ "$#" -eq 6 ]; then
     timeout -k 3s 300s dd if="$6" of="$DEV" \
-        conv=nocreat status=none \
+        conv=nocreat status=none 2>/dev/null \
         || fail "Print transfer failed"
 else
     timeout -k 3s 300s dd of="$DEV" \
-        conv=nocreat status=none \
+        conv=nocreat status=none 2>/dev/null \
         || fail "Print transfer failed"
 fi
 
