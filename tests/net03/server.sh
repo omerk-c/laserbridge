@@ -110,6 +110,17 @@ ErrorLog stderr
 AccessLog /dev/null
 PageLog /dev/null
 EOF
+if [[ ${1:-} == --stock-mime ]]; then
+    echo 'Using stock MIME database (strict control)'
+else
+    echo 'Using isolated PostScript MIME database'
+    # Only the synthetic PostScript filter is available in this scheduler.
+    mkdir -p /tmp/data/mime
+    printf 'application/postscript ps string(0,%%!)\n' >/tmp/data/mime/mime.types
+    printf 'application/vnd.cups-postscript\n' >>/tmp/data/mime/mime.types
+    printf 'application/postscript application/vnd.cups-postscript 0 -\n' >/tmp/data/mime/mime.convs
+    echo 'DataDir /tmp/data' >>/etc/cups/cups-files.conf
+fi
 cat >/etc/cups/cupsd.conf <<'EOF'
 ServerName printlab.local
 DNSSDHostName printlab.local
@@ -132,11 +143,34 @@ Allow from localhost
 Allow from 192.0.2.0/24
 Allow from [fd03:1::]/64
 </Location>
+<Policy default>
+  <Limit All>
+    Order allow,deny
+    Allow from localhost
+  </Limit>
+</Policy>
+<Policy Fixture>
+  JobPrivateAccess @SYSTEM
+  JobPrivateValues all
+  SubscriptionPrivateAccess @SYSTEM
+  SubscriptionPrivateValues all
+  <Limit Get-Printer-Attributes Validate-Job Print-Job>
+    Order allow,deny
+    Allow from localhost
+    Allow from 192.0.2.0/24
+    Allow from [fd03:1::]/64
+  </Limit>
+  <Limit All>
+    Order allow,deny
+    Allow from localhost
+  </Limit>
+</Policy>
 EOF
 for queue in Unit Other; do
     cat >>/etc/cups/printers.conf <<EOF
 <Printer $queue>
 Info $queue
+OpPolicy default
 DeviceURI fixture:/sink
 State Idle
 Accepting Yes
@@ -173,6 +207,7 @@ if [ "$#" -eq 6 ]; then cat "$6"; else cat; fi
 EOF
 cat >/tmp/bin/backend/fixture <<'EOF'
 #!/bin/sh
+[ "$3" = fixture-private-marker ] || exit 1
 if [ "$#" -eq 6 ]; then cat "$6"; else cat; fi >> /tmp/sink
 EOF
 chmod 755 /tmp/bin/{filter/fixture-filter,backend/fixture}
@@ -196,28 +231,57 @@ client() {
         --ro-bind /tmp/ca.crt /tmp/ca.crt --ro-bind /tmp/client.conf /etc/cups/client.conf \
         --ro-bind /etc/cups/ssl/printlab.local.crt /etc/cups/ssl/printlab.local.crt \
         --ro-bind /tests/net03 /tests/net03 --chdir /tmp --setenv HOME /tmp \
-        --setenv LASERBRIDGE_DISPOSABLE_CLIENT yes /usr/bin/python3 -IB /tests/net03/client.py "$2"
+        --setenv LASERBRIDGE_DISPOSABLE_CLIENT yes /usr/bin/python3 -IB /tests/net03/client.py "${@:2}"
 }
 share() {
     unshare --user --map-user=1000 --map-group=1000 python3 -IB - "$1" <<'PY'
 import cups, sys
 conn = cups.Connection(host="/run/cups/cups.sock")
-conn.setPrinterShared("Unit", sys.argv[1] == "on")
+# Revoke access before withdrawing discovery. The sharing flag alone
+# did not deny Validate-Job while the network operation policy remained.
+if sys.argv[1] == "on":
+    conn.setPrinterShared("Unit", True)
+    conn.setPrinterOpPolicy("Unit", "Fixture")
+else:
+    conn.setPrinterOpPolicy("Unit", "default")
+    conn.setPrinterShared("Unit", False)
 assert conn.getPrinterAttributes(name="Unit")["printer-is-shared"] == (sys.argv[1] == "on")
 PY
 }
+# Remote clients have no authenticated identity. Only the local observer
+# may read job state, including the job ID used for the denial test.
+completed_job() {
+    unshare --user --map-user=1000 --map-group=1000 python3 -IB - "$1" <<'PY'
+import cups, sys, time
+conn = cups.Connection(host="/run/cups/cups.sock")
+for _ in range(80):
+    jobs = conn.getJobs(which_jobs="all", requested_attributes=["job-id", "job-state"])
+    if len(jobs) == int(sys.argv[1]) and all(
+            job["job-state"] == cups.IPP_JOB_COMPLETED for job in jobs.values()):
+        print(max(jobs))
+        break
+    time.sleep(.1)
+else:
+    sys.exit("FAIL local completion check")
+PY
+}
 client "$trusted" absent
+client "$trusted" denied
 share on
 client "$trusted" discover
 client "$denied" absent
 client "$denied" denied
 test ! -e /tmp/sink
 raw_blocked=0
+count=0
 for family in 4 6; do
     client "$trusted" "print$family" | tee /tmp/result
     if grep -q '^BLOCKED A06' /tmp/result; then
         raw_blocked=1
     fi
+    count=$((count + 1))
+    job=$(completed_job "$count")
+    client "$trusted" "privacy$family" "$job"
     printf 'FILTERED\n%%!PS-Adobe-3.0\n%%%%Pages: 1\nshowpage\n' >> /tmp/expected
     cmp -s /tmp/expected /tmp/sink
     echo "PASS A06 IPv$family completed job and exact filtered output"
@@ -234,9 +298,15 @@ share off
 wait "$observer"
 grep -Fx "PASS A07 multicast withdrawal for the observed IPPS service" /tmp/observer.out
 client "$trusted" withdrawn
+client "$trusted" denied
+if grep -Fq fixture-private-marker /tmp/scheduler.log; then
+    echo 'FAIL A13 private marker in scheduler log'
+    exit 1
+fi
+echo 'PASS A13 synthetic title absent from scheduler log'
 if (( raw_blocked )); then
     echo 'BLOCKED network release requires raw rejection'
-    if [[ ${1:-} == --require-raw-rejection ]]; then
+    if [[ $# -gt 0 ]]; then
         exit 2
     fi
 else
