@@ -12,7 +12,7 @@ base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 serverbin=/usr/lib/cups
 if command -v cups-config >/dev/null; then serverbin=$(cups-config --serverbin); fi
 dest="$serverbin/backend/laserbridge"
-[[ ! -L "$dest" ]] || { echo 'Refusing to remove a symlink.' >&2; exit 1; }
+bash "$base/tools/check-ownership.sh" "$dest"
 if [[ ! -e "$dest" ]]; then echo 'Backend not installed.'; exit 0; fi
 cmp -s "$base/laserbridge" "$dest" || { echo 'Backend differs; refusing to remove it.' >&2; exit 1; }
 rm -- "$dest"

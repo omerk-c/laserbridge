@@ -20,7 +20,7 @@ done
 serverbin=/usr/lib/cups
 if command -v cups-config >/dev/null; then serverbin=$(cups-config --serverbin); fi
 dest="$serverbin/backend/laserbridge"
-[[ -d "$serverbin/backend" && ! -L "$dest" ]] || { echo 'Invalid backend location.' >&2; exit 1; }
+bash "$base/tools/check-ownership.sh" "$dest"
 bash -n "$base/laserbridge"
 if [[ -e "$dest" ]]; then
   if cmp -s "$base/laserbridge" "$dest"; then
