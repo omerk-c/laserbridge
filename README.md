@@ -57,12 +57,12 @@ LC_ALL=C lp -d LaserBridge1018 -o media=A4 -o sides=one-sided example.pdf
 
 1. Advertises a CUPS device URI in discovery mode.
 2. Loads usblp and identifies the matching character device via sysfs/udev.
-3. Checks printer identity and the firmware marker; transfers firmware if needed and verifies the marker again.
+3. Checks the model and firmware marker. After a firmware transfer it verifies the USB parent, model and marker again. A changed target stops the job.
 4. Transfers the job file or standard input to the USB device using bounded timeouts.
 
 ## Limitations
 
-Discovery advertises the supported model even when unplugged. The backend assumes the firmware becomes ready after a ten-second wait and that its device node remains available. Successful transfer is not proof of physical page completion. The backend does not separately implement copy counting, advanced status polling, CUPS side-channel handling or multi-printer selection. Retrying a partially transferred job can duplicate pages. CUPS legacy driver support may change; the backend is not a CUPS 3 Printer Application.
+Discovery advertises the supported model even when unplugged. The backend expects the device node and USB parent to remain stable across a ten-second firmware wait. It accepts the exact model as a standalone field or in an `MDL` or `MODEL` field. Confirm compatibility with the target printer before replacing a working installation. Successful transfer is not proof of physical page completion. The backend does not separately implement copy counting, advanced status polling, CUPS side-channel handling or multi-printer selection. Retrying a partially transferred job can duplicate pages. CUPS legacy driver support may change; the backend is not a CUPS 3 Printer Application.
 
 ## Uninstallation
 
@@ -88,7 +88,7 @@ The LaserBridge source code and project documentation are released under the MIT
 - `sudo bash tools/uninstall.sh`: removes only an identical installed backend. For a package-managed installation use the package manager instead.
 - `makepkg -si`: optional Arch package from the repository root; requires the separate foo2zjs dependency (or a package providing it), its PPD and legitimate firmware. It does not install firmware or configure CUPS.
 - `python3 -B -m unittest discover -s tests -v`: offline regression suite.
-- `bash tools/test.sh` also runs diagnostics that query USB and CUPS. Use a disposable environment for isolation.
+- `bash tools/test.sh` runs the offline checks and optional Ghostscript render. Diagnostics run only with `--help`.
 - [Test guide](docs/TESTING.md) — offline tests and physical acceptance checklist.
 - [Changelog](CHANGELOG.md)
 
@@ -99,5 +99,7 @@ sharing plans and reversible staging in a disconnected CUPS lab. Network
 activation is disabled. The controller is separate from the 1.0.0 installer.
 
 The [IPPS and DNS-SD lab](docs/network-clients.md) exercises two isolated
-client networks with synthetic queues. The lab scheduler accepted raw
-format validation, which blocks network release.
+client networks with synthetic queues. The stock MIME database still
+permits raw format validation. A restricted test database rejects it.
+**Network release remains blocked.** See the [NET-04 security review](docs/security-review.md)
+for regression results, CI coverage and remaining risks.
