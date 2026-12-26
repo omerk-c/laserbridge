@@ -1,0 +1,45 @@
+name: LaserBridge checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject private planning files and firmware
+        run: |
+          python3 -IB - <<'PY'
+          from pathlib import Path
+          import subprocess
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          for raw in filter(None, files):
+              path = Path(raw.decode("utf-8", errors="replace").lower())
+              if (path.suffix in {".dl", ".fw", ".bin", ".key", ".pem"}
+                      or path.name in {"handoff.md", "start.md", "acceptance.md", "roadmap.md"}
+                      or path.name.startswith(".env") or "hesaplar" in path.parts):
+                  raise SystemExit("Unexpected private or binary input")
+          PY
+      - name: Lint shell scripts
+        run: |
+          shellcheck -x --severity=warning laserbridge tools/*.sh tests/*.sh tests/net03/*.sh
+          # makepkg reads metadata and defines the source and package directories.
+          shellcheck --severity=warning -s bash -e SC2034,SC2154 PKGBUILD
+      - name: Check syntax, offline regressions and optional A4 render
+        run: timeout -k 5s 90s bash tools/test.sh
+      - name: Stage package and exercise backend discovery
+        run: timeout -k 5s 30s bash tools/check-package.sh
+      - name: Record separate release gates
+        run: |
+          echo 'SKIP Arch CUPS labs need a pinned package and nested namespaces.'
+          echo 'SKIP native package installation and approved physical tests.'

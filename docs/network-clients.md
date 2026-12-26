@@ -1,10 +1,11 @@
 # NET-03 | IPPS clients and DNS-SD verification
 
-**Network release is blocked.** In the isolated CUPS 2.4.21 fixture,
+**Network release is blocked.** With the stock CUPS 2.4.21 MIME database,
 Validate-Job accepted `application/vnd.cups-raw` over both IPv4 and IPv6.
 The test sent only a validation request for that format. The
 [controller](controller.md) keeps live network activation disabled.
-The [USB identity finding](net-01-audit.md) also remains open.
+The [security review](security-review.md) covers the restricted lab profile,
+the USB regression fix and remaining limitations.
 
 ## Run the isolated clients
 
@@ -15,12 +16,14 @@ OpenSSL, Python, pycups and dnspython. Use the distribution's CUPS tools
 and matching cached `cups` package (epoch 2, version 2.4.21-1).
 The launcher extracts the scheduler into a temporary filesystem.
 
-From the source root, run the offline suite first. Choose the strict
-integration command when deciding whether to advance a release.
+From the source root, run the offline suite first. Compare both strict
+runs. The first uses a dedicated PostScript database. The second uses the
+distribution database and currently exits 2. Keep the host settings intact.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
 bash tests/net03_lab.sh --require-raw-rejection
+bash tests/net03_lab.sh --stock-mime
 ```
 
 The [launcher](../tests/net03_lab.sh) creates a fresh private network
@@ -66,8 +69,9 @@ addresses and certificates exist only inside the lab.
    [ipptool](https://openprinting.github.io/cups/doc/man-ipptool.html)
    separately with `-4` and `-6`. The [IPP checks](../tests/net03/print.test)
    query capabilities, validate the format, submit a single synthetic
-   PostScript page and poll the job until completed. The server compares
-   the resulting bytes with the expected output from its test filter.
+   PostScript page and check its assigned ID. A local observer waits for
+   completion over the private CUPS socket. The server compares the bytes
+   with the expected output from its test filter.
    This exercises a synthetic backend. Physical output and the 1018
    rendering chain require separate tests.
 5. For a future Windows lab, provision the approved trust chain in the
@@ -78,8 +82,8 @@ addresses and certificates exist only inside the lab.
    Record the OS build, selected format, job result and cleanup separately.
    Windows interoperability remains untested. See
    [Microsoft PrintManagement](https://learn.microsoft.com/en-us/powershell/module/printmanagement/add-printer?view=windowsserver2025-ps).
-6. After the tests the lab unshares the queue. Its observer checks for
-   a multicast goodbye with TTL zero and performs fresh IPP and IPPS
+6. The lab restores the local-only operation policy before unsharing
+   the queue. Its observer checks for a multicast goodbye with TTL zero and performs fresh IPP and IPPS
    lookups. A separate client test should also verify cache expiry after
    a server restart. Discard test queues and test trust anchors with the
    disposable clients.
@@ -88,12 +92,12 @@ addresses and certificates exist only inside the lab.
 
 | Gate | Evidence in this lab | Remaining work |
 | --- | --- | --- |
-| A05 | IPPS submission succeeded on both families. The excluded client received HTTP 403 on Validate-Job. The trusted client received 403 on the administration and control queue paths. | Test operation-level permissions, job ownership, path and URI mismatches, firewall scope and address changes. |
-| A06 | Six IPP checks per family passed. Unsupported MIME validation and submission were rejected. The test sink received the exact filtered bytes. [Raw validation](../tests/net03/raw.test) succeeded unexpectedly. | Require raw rejection before release. Verify PDF, raster, copies, privacy and real conversion separately. |
+| A05 | IPPS submission succeeded on both families. The excluded client received HTTP 403 on Validate-Job. The trusted client received 403 on the administration and control queue paths. | See NET-04 for operation and target URI checks. Test job ownership, firewall scope and address changes separately. |
+| A06 | Five client checks per family passed with a separate local completion check. Unsupported MIME validation and submission were rejected. The test sink received the exact filtered bytes. [Raw validation](../tests/net03/raw.test) was rejected only in the restricted profile. | Require raw rejection before release. Verify PDF, raster, copies, privacy and real conversion separately. |
 | A07 | IPv4 multicast was silent before sharing and on the excluded link. The trusted client resolved a single IPPS instance and observed withdrawal. | IPv6 multicast, OS discovery UI, restart and cache behavior remain untested. |
 | A14 | The lab trusted its issued certificate. Python TLS checks rejected an unknown issuer and a wrong hostname. The IPv4 listener refused plaintext. OpenSSL rejected the expired leaf at a simulated verification time. | Exercise certificate replacement, client-specific trust stores and renewal. |
 
 Keep the test policy confined to this fixture. It targets a single synthetic
-destination, uses a private D-Bus instance and exercises job status with a
-single synthetic submitter. The [acceptance matrix](network-validation.md)
+destination, uses a private D-Bus instance and denies remote job queries.
+The [acceptance matrix](network-validation.md)
 describes the broader security, packaging and hardware checks.
