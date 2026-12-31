@@ -271,6 +271,10 @@ share on
 client "$trusted" discover
 client "$denied" absent
 client "$denied" denied
+if [[ ${1:-} != --stock-mime ]]; then
+    client "$trusted" mobile4
+    client "$trusted" mobile6
+fi
 test ! -e /tmp/sink
 raw_blocked=0
 count=0

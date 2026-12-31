@@ -15,6 +15,7 @@ the local scheduler and may trigger socket activation.
 ```sh
 ./laserbridgectl inspect
 ./laserbridgectl status --queue Unit
+./laserbridgectl capabilities --queue Unit
 ./laserbridgectl plan --queue Unit --interface net0 \
   --address 192.168.50.2 --subnet 192.168.50.0/24 --discovery off
 ```
@@ -22,6 +23,9 @@ the local scheduler and may trigger socket activation.
 `inspect` reports counts. Supply an exact queue name to inspect that
 destination. `status` requires a queue. A successful query establishes
 scheduler reachability only. It cannot establish physical printer readiness.
+`capabilities` reports predefined IPP attributes advertised by an exact
+local queue. See the [mobile validation guide](mobile-validation.md) for
+the scope and interpretation of the output.
 
 `plan` has no write path. Choose one interface, one assigned host address,
 one canonical on-link prefix and an explicit discovery choice (on or off).

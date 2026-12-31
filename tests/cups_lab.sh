@@ -99,7 +99,9 @@ fi
 test ! -e /var/lib/laserbridge/transaction.json
 echo "PASS A02 non-admin CLI refused before staging"
 python3 -I -B - <<'PY'
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -112,6 +114,20 @@ conn = ctl.local_connection()
 before = ctl.inventory(conn)
 config = Path("/etc/cups/cupsd.conf")
 original = config.read_bytes()
+printers_file = Path("/etc/cups/printers.conf")
+original_printers = printers_file.read_bytes()
+jobs = conn.getJobs(which_jobs="all")
+probe = subprocess.run(["./laserbridgectl", "capabilities", "--queue", "Unit"],
+                       check=True, capture_output=True, text=True, timeout=12)
+reported = json.loads(probe.stdout)
+assert reported["state"] == "inspected" and reported["changes"] == []
+assert reported["advertised"]["get_printer_attributes"] is True
+assert reported["advertised"]["ipp_2_0"] is True
+assert reported["client_compatibility"] == "unverified" and not reported["network_activation"]
+assert not probe.stderr and "Unit" not in probe.stdout and "laserbridge:/" not in probe.stdout
+assert before == ctl.inventory(conn) and jobs == conn.getJobs(which_jobs="all")
+assert config.read_bytes() == original and printers_file.read_bytes() == original_printers
+print("PASS NET-07 redacted capabilities on a private CUPS socket without mutations")
 stage = ["apply", *ARGS, "--stage-only"]
 # Exercise the transaction directly as the sandbox owner. No administrator
 # privileges. A synthetic network identity stands in for a disconnected LAN.
