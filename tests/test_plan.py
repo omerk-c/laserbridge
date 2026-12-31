@@ -73,9 +73,34 @@ class Planning(unittest.TestCase):
             self.assertEqual(first, ctl.execute(args, Connection))
             self.assertEqual(ip.call_args.args[0][-1], "net0")
             self.assertNotIn("shell", ip.call_args.kwargs)
-        self.assertEqual(first["changes"][0]["before"], False)
+        self.assertEqual(first["changes"], [])
+        self.assertIn("raw_rejection_unverified", first["blockers"])
         self.assertIn("ingress_unverified", first["blockers"])
         self.assertNotRegex(json.dumps(first), r"Unit|net0|192\.168|uuid")
+
+    def test_network_never_proposes_sharing_the_stock_queue(self):
+        for formats, blocker in [
+            (["application/pdf", "APPLICATION/VND.CUPS-RAW; x=private"], "raw_format_advertised"),
+            ("application/vnd.cups-raw", "raw_format_advertised"),
+            (["application/postscript"], "raw_rejection_unverified"),
+            ("application/octet-stream", "raw_rejection_unverified"),
+            ([], "raw_rejection_unverified"),
+        ]:
+            with self.subTest(formats=formats):
+                self.conn.queues["Unit"]["document-format-supported"] = formats
+                with patch.object(ctl.socket, "if_nametoindex", return_value=4), \
+                     patch.object(ctl.subprocess, "run", return_value=Mock(stdout=json.dumps(link_data()))):
+                    result = ctl.execute(ctl.parse(["plan", *ARGS]), lambda: self.conn)
+                self.assertIn(blocker, result["blockers"])
+                self.assertEqual(result["state"], "blocked")
+                self.assertFalse(result["network_activation"])
+                self.assertEqual(result["changes"], [])
+                self.assertNotIn("private", json.dumps(result))
+
+    def test_invalid_format_refused_before_network_plan(self):
+        self.conn.queues["Unit"]["document-format-supported"] = ["application/pdf\n"]
+        with self.assertRaisesRegex(ctl.Refused, "invalid_capability_response"):
+            ctl.execute(ctl.parse(["plan", *ARGS]), lambda: self.conn)
 
     def test_conflicts_and_raw_queues(self):
         self.conn.queues["Other"] = printer("Other")
@@ -98,4 +123,5 @@ class Planning(unittest.TestCase):
         intent = ctl.parse(["plan", *ARGS, "--stage-only"]).intent
         result = ctl.plan(intent, before, lambda _: (4, 24))
         self.assertEqual(result["blockers"], ["privileged_preflight_required"])
+        self.assertEqual(result["changes"], [{"attribute": "printer-is-shared", "before": False, "after": True}])
         self.assertEqual(before, ctl.inventory(self.conn))

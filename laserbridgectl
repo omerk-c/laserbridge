@@ -184,7 +184,7 @@ def local_link(intent):
         raise Refused("interface_unverified") from None
 
 
-def plan(intent, queues, link=local_link):
+def plan(intent, queues, link=local_link, *, advertised_raw=None):
     family = intent.validate()
     target = selected(queues, intent.queue)
     issues = []
@@ -208,9 +208,12 @@ def plan(intent, queues, link=local_link):
     else:
         issues.extend(["device_identity_unresolved", "ingress_unverified",
                        "ipps_policy_unverified"])
+        # A negative advertisement cannot prove rejection by the scheduler.
+        issues.append("raw_format_advertised" if advertised_raw is True
+                      else "raw_rejection_unverified")
         if intent.discovery == "on":
             issues.append("discovery_unverified")
-    changes = [] if target.shared else [
+    changes = [] if target.shared or not intent.stage_only else [
         {"attribute": "printer-is-shared", "before": False, "after": True}]
     return report("plan", "blocked", issues, changes, address_family=family,
                   stage_only=intent.stage_only, network_activation=False)
@@ -454,6 +457,8 @@ def capabilities(conn, queue):
             valid = (0 < len(value) <= 127 and value.isascii() and value.isprintable()
                      if value_type is str else 0 <= value <= 0x7fffffff)
             require(valid, "invalid_capability_response")
+        if attribute == "document-format-supported":
+            values = [value.partition(";")[0].strip().lower() for value in values]
         result.update({key: expected in values if values else None
                        for key, expected in allowlist.items()})
     return report("capabilities", "inspected", advertised=result,
@@ -519,7 +524,11 @@ def execute(args, connect):
     if args.action == "capabilities":
         return capabilities(conn, selected(queues, args.queue))
     if args.action == "plan":
-        return plan(args.intent, queues)
+        target = selected(queues, args.queue)
+        raw = None
+        if target.local and target.laserbridge and not args.intent.stage_only:
+            raw = capabilities(conn, target)["advertised"]["raw"]
+        return plan(args.intent, queues, advertised_raw=raw)
     info = dict(queue_count=len(queues), shared_count=sum(q.shared for q in queues))
     if args.queue is not None:
         q = selected(queues, args.queue)
