@@ -410,6 +410,56 @@ def transact(args, conn, folder):
                   transaction=record["id"], network_activation=False)
 
 
+# IPP operation IDs (RFC 8011). Values outside these allowlists are never
+# returned to the caller. A missing or empty attribute is unknown.
+CAPABILITY_FIELDS = {
+    "document-format-supported": (str, {
+        "pdf": "application/pdf",
+        "pwg_raster": "image/pwg-raster",
+        "urf": "image/urf",
+        "jpeg": "image/jpeg",
+        "raw": "application/vnd.cups-raw",
+        "octet_stream": "application/octet-stream",
+    }),
+    "ipp-versions-supported": (str, {"ipp_2_0": "2.0"}),
+    "operations-supported": (int, {
+        "get_printer_attributes": 0x000b,
+        "validate_job": 0x0004,
+        "print_job": 0x0002,
+        "create_job": 0x0005,
+        "send_document": 0x0006,
+        "get_job_attributes": 0x0009,
+        "cancel_job": 0x0008,
+    }),
+}
+
+
+def capabilities(conn, queue):
+    require(queue.local, "nonlocal_destination")
+    attrs = conn.getPrinterAttributes(name=queue.name, requested_attributes=[
+        "printer-name", "printer-uuid", "printer-config-change-time", *CAPABILITY_FIELDS,
+    ])
+    require(type(attrs) is dict, "invalid_capability_response")
+    revision = attrs.get("printer-config-change-time")
+    require(attrs.get("printer-name") == queue.name and attrs.get("printer-uuid") == queue.uuid
+            and type(revision) is int and revision == queue.revision, "destination_changed")
+    result = {}
+    for attribute, (value_type, allowlist) in CAPABILITY_FIELDS.items():
+        values = attrs.get(attribute, [])
+        if type(values) is value_type:
+            values = [values]
+        require(type(values) in (list, tuple) and len(values) <= 256, "invalid_capability_response")
+        for value in values:
+            require(type(value) is value_type, "invalid_capability_response")
+            valid = (0 < len(value) <= 127 and value.isascii() and value.isprintable()
+                     if value_type is str else 0 <= value <= 0x7fffffff)
+            require(valid, "invalid_capability_response")
+        result.update({key: expected in values if values else None
+                       for key, expected in allowlist.items()})
+    return report("capabilities", "inspected", advertised=result,
+                  client_compatibility="unverified", network_activation=False)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Refused("invalid_arguments")
@@ -418,7 +468,7 @@ class Parser(argparse.ArgumentParser):
 def parse(argv):
     parser = Parser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inspect", "status", "plan", "apply", "rollback"):
+    for action in ("inspect", "status", "capabilities", "plan", "apply", "rollback"):
         cmd = commands.add_parser(action, allow_abbrev=False)
         if action in ("apply", "rollback"):
             cmd.add_argument("--dry-run", action="count", default=0)
@@ -464,7 +514,10 @@ def execute(args, connect):
                 return transact(args, connect(), folder)
         except OSError:
             raise Refused("preflight_or_storage_failure") from None
-    queues = inventory(connect())
+    conn = connect()
+    queues = inventory(conn)
+    if args.action == "capabilities":
+        return capabilities(conn, selected(queues, args.queue))
     if args.action == "plan":
         return plan(args.intent, queues)
     info = dict(queue_count=len(queues), shared_count=sum(q.shared for q in queues))
