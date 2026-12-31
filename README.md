@@ -9,7 +9,7 @@ A small, independent CUPS backend for the HP LaserJet 1018 USB printer on modern
 - Linux with the `usblp` kernel module and udev
 - CUPS 2.x with legacy PPD/backend support
 - Working Foomatic/foo2zjs-z1 filter and PPD for the LaserJet 1018
-- `usb_printerid` (provided by a suitable foo2zjs installation), Bash, coreutils and kmod
+- `usb_printerid` (provided by a suitable foo2zjs installation), Bash, coreutils, util-linux and kmod
 - Legitimately obtained LaserJet 1018 firmware in printer-ready .dl format at `/usr/lib/firmware/hp/sihp1018.dl`
 
 Install dependencies from your distribution's trusted package sources. On Arch-based systems, see the [ArchWiki printer-specific guide](https://wiki.archlinux.org/title/CUPS/Printer-specific_problems). Review AUR packages before installing them. Firmware and third-party drivers are **not included** in this repository; their own licenses apply.
@@ -40,7 +40,7 @@ LC_ALL=C lpinfo -v
 LC_ALL=C lpinfo -m | grep -i 'LaserJet 1018'
 ```
 
-Create a printer in the [local CUPS administration interface](http://localhost:631/admin), select the LaserBridge device (`laserbridge:/1018`) and choose the HP LaserJet 1018 Foomatic/foo2zjs-z1 PPD. Do not choose a raw or IPP Everywhere queue: this printer needs rendered data. Use one queue per physical printer. The backend selects the first matching USB printer.
+Create a printer in the [local CUPS administration interface](http://localhost:631/admin), select the LaserBridge device (`laserbridge:/1018`) and choose the HP LaserJet 1018 Foomatic/foo2zjs-z1 PPD. Do not choose a raw or IPP Everywhere queue: this printer needs rendered data. Use one queue per physical printer. The default URI requires one matching printer. Local queues can bind to USB ports as described in the [USB profiles guide](docs/usb-profiles.md).
 
 Check the queue and send a PDF (replace the example filename and queue name if needed):
 
@@ -66,7 +66,7 @@ LC_ALL=C lp -d LaserBridge1018 -o media=A4 -o sides=one-sided example.pdf
 
 ## Limitations
 
-Discovery advertises the supported model even when unplugged. The backend expects the device node and USB parent to remain stable across a ten-second firmware wait. It accepts the exact model as a standalone field or in an `MDL` or `MODEL` field. Confirm compatibility with the target printer before replacing a working installation. Successful transfer is not proof of physical page completion. The backend does not separately implement copy counting, advanced status polling, CUPS side-channel handling or multi-printer selection. Retrying a partially transferred job can duplicate pages. CUPS legacy driver support may change; the backend is not a CUPS 3 Printer Application.
+Discovery advertises the supported model even when unplugged. The backend locks the selected port for the job and expects the device node and USB parent to remain stable across a ten-second firmware wait. It accepts the exact model as a standalone field or in an `MDL` or `MODEL` field. Confirm compatibility with the target printer before replacing a working installation. Successful transfer is not proof of physical page completion. The backend does not separately implement copy counting, advanced status polling, CUPS side-channel handling or dynamic printer selection. Retrying a partially transferred job can duplicate pages. CUPS legacy driver support may change; the backend is not a CUPS 3 Printer Application.
 
 ## Uninstallation
 

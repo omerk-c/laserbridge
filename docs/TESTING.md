@@ -52,7 +52,9 @@ Stop if trust checks fail or a client requires a blocked operation.
 Schedule each interruption separately. With no pending jobs, check
 three printer power cycles, a USB disconnect and reconnect, and a host
 reboot. Verify the same target, preserved local settings and firmware
-readiness after each event. An approved follow-up print should complete
+readiness after each event. For a port-bound queue, confirm the binding
+after reconnect and reboot. See the [USB profiles guide](usb-profiles.md).
+An approved follow-up print should complete
 once. Do not disconnect during a production job or replay uncertain output.
 
 ## Sanitized evidence
