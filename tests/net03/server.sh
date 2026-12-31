@@ -79,9 +79,6 @@ openssl req -config /tmp/req.cnf -new -x509 -newkey rsa:2048 -nodes -days 2 \
     -subj /CN=FixtureCA -addext basicConstraints=critical,CA:TRUE \
     -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash \
     -keyout ca.key -out ca.crt >/tmp/cert.log 2>&1
-openssl req -config /tmp/req.cnf -new -newkey rsa:2048 -nodes -subj /CN=printlab.local \
-    -keyout /etc/cups/ssl/printlab.local.key \
-    -out leaf.csr >>/tmp/cert.log 2>&1
 cat >/tmp/leaf.cnf <<'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
@@ -90,10 +87,17 @@ subjectAltName=DNS:printlab.local,IP:192.0.2.1,IP:fd03:1::1
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid
 EOF
-openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
-    -days 1 -extfile /tmp/leaf.cnf -out /etc/cups/ssl/printlab.local.crt >>/tmp/cert.log 2>&1
 leaf=/etc/cups/ssl/printlab.local.crt
-openssl verify -CAfile ca.crt -verify_hostname printlab.local "$leaf" >/dev/null
+issue_leaf() {
+    openssl req -config /tmp/req.cnf -new -newkey rsa:2048 -nodes -subj /CN=printlab.local \
+        -keyout /etc/cups/ssl/printlab.local.key \
+        -out leaf.csr >>/tmp/cert.log 2>&1
+    openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+        -days 1 -extfile /tmp/leaf.cnf -out /etc/cups/ssl/printlab.local.crt >>/tmp/cert.log 2>&1
+    openssl verify -CAfile ca.crt -verify_hostname printlab.local "$leaf" >/dev/null
+}
+issue_leaf
+cp "$leaf" /tmp/original.crt
 # Check expiry after the leaf lifetime, while the issuer is still valid.
 if openssl verify -CAfile ca.crt -attime "$(($(date +%s) + 129600))" "$leaf" >expiry.log 2>&1; then
     exit 1
@@ -165,6 +169,19 @@ Allow from [fd03:1::]/64
     Allow from localhost
   </Limit>
 </Policy>
+<Policy AuthenticatedFixture>
+  <Limit Get-Printer-Attributes Validate-Job Print-Job>
+    AuthType Basic
+    Require user lab
+    Order allow,deny
+    Allow from 192.0.2.0/24
+    Allow from [fd03:1::]/64
+  </Limit>
+  <Limit All>
+    Order allow,deny
+    Allow from localhost
+  </Limit>
+</Policy>
 EOF
 for queue in Unit Other; do
     cat >>/etc/cups/printers.conf <<EOF
@@ -215,9 +232,14 @@ chmod 755 /tmp/bin/{filter/fixture-filter,backend/fixture}
 scheduler() { unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd "$@"; }
 ln -s /usr/lib/cups/daemon /tmp/bin/daemon
 scheduler -t >/tmp/syntax.log 2>&1 || { echo 'FAIL scheduler syntax'; exit 1; }
-scheduler -f >/tmp/scheduler.log 2>&1 &
-for _ in {1..80}; do [[ -S /run/cups/cups.sock ]] && break; sleep .05; done
-test -S /run/cups/cups.sock
+start_scheduler() {
+    unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd -f >>/tmp/scheduler.log 2>&1 &
+    scheduler_pid=$!
+    for _ in {1..80}; do [[ -S /run/cups/cups.sock ]] && break; sleep .05; done
+    kill -0 "$scheduler_pid"
+    test -S /run/cups/cups.sock
+}
+start_scheduler
 cat >/tmp/client.conf <<'EOF'
 Encryption Required
 TrustOnFirstUse No
@@ -225,9 +247,14 @@ ValidateCerts Yes
 AllowAnyRoot No
 EOF
 client() {
+    local -a extra=()
+    if [[ $2 == authenticated ]]; then
+        extra=(--ro-bind /tmp/fixture-credential /tmp/fixture-credential)
+    fi
     nsenter -n -t "$1" bwrap --die-with-parent --ro-bind /usr /usr \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
         --proc /proc --dev /dev --tmpfs /tmp --ro-bind /etc/hosts /etc/hosts \
+        "${extra[@]}" --ro-bind /tmp/original.crt /tmp/original.crt \
         --ro-bind /tmp/ca.crt /tmp/ca.crt --ro-bind /tmp/client.conf /etc/cups/client.conf \
         --ro-bind /etc/cups/ssl/printlab.local.crt /etc/cups/ssl/printlab.local.crt \
         --ro-bind /tests/net03 /tests/net03 --chdir /tmp --setenv HOME /tmp \
@@ -239,13 +266,13 @@ import cups, sys
 conn = cups.Connection(host="/run/cups/cups.sock")
 # Revoke access before withdrawing discovery. The sharing flag alone
 # did not deny Validate-Job while the network operation policy remained.
-if sys.argv[1] == "on":
+if sys.argv[1] in ("on", "authenticated"):
     conn.setPrinterShared("Unit", True)
-    conn.setPrinterOpPolicy("Unit", "Fixture")
+    conn.setPrinterOpPolicy("Unit", "Fixture" if sys.argv[1] == "on" else "AuthenticatedFixture")
 else:
     conn.setPrinterOpPolicy("Unit", "default")
     conn.setPrinterShared("Unit", False)
-assert conn.getPrinterAttributes(name="Unit")["printer-is-shared"] == (sys.argv[1] == "on")
+assert conn.getPrinterAttributes(name="Unit")["printer-is-shared"] == (sys.argv[1] != "off")
 PY
 }
 # Remote clients have no authenticated identity. Only the local observer
@@ -265,6 +292,7 @@ else:
     sys.exit("FAIL local completion check")
 PY
 }
+client "$trusted" original
 client "$trusted" absent
 client "$trusted" denied
 share on
@@ -303,6 +331,41 @@ wait "$observer"
 grep -Fx "PASS A07 multicast withdrawal for the observed IPPS service" /tmp/observer.out
 client "$trusted" withdrawn
 client "$trusted" denied
+# Withdraw first. Only the disposable scheduler and its leaf are replaced.
+kill -TERM "$scheduler_pid"
+wait "$scheduler_pid"
+test ! -S /run/cups/cups.sock
+issue_leaf
+# A single random credential exists only in the server tmpfs and the
+# authenticated test client. The fixture account is private to this namespace.
+openssl rand -hex 24 >/tmp/fixture-credential
+mkdir -p /etc/pam.d
+printf 'auth required pam_unix.so\naccount required pam_unix.so\n' >/etc/pam.d/cups
+{
+    printf 'lab:'
+    openssl passwd -6 -stdin </tmp/fixture-credential | tr -d '\n'
+    printf ':1000:1000::/tmp:/bin/false\n'
+    grep -v '^lab:' /etc/passwd
+} >/tmp/new-passwd
+mv /tmp/new-passwd /etc/passwd
+start_scheduler
+client "$trusted" rotated
+client "$trusted" denied
+share authenticated
+client "$denied" denied
+client "$trusted" authenticated
+share off
+client "$trusted" denied
+cmp -s /tmp/expected /tmp/sink
+python3 -IB - <<'PY'
+import base64
+from pathlib import Path
+
+credential = Path("/tmp/fixture-credential").read_bytes().strip()
+log = Path("/tmp/scheduler.log").read_bytes()
+assert credential and credential not in log and base64.b64encode(b"lab:" + credential) not in log
+print("PASS A13 fixture credential absent from scheduler log")
+PY
 if grep -Fq fixture-private-marker /tmp/scheduler.log; then
     echo 'FAIL A13 private marker in scheduler log'
     exit 1
