@@ -125,6 +125,10 @@ assert reported["advertised"]["get_printer_attributes"] is True
 assert reported["advertised"]["ipp_2_0"] is True
 assert reported["client_compatibility"] == "unverified" and not reported["network_activation"]
 assert not probe.stderr and "Unit" not in probe.stdout and "laserbridge:/" not in probe.stdout
+plan = ctl.execute(ctl.parse(["plan", *ARGS]), lambda: conn)
+expected = "raw_format_advertised" if reported["advertised"]["raw"] else "raw_rejection_unverified"
+assert expected in plan["blockers"] and not plan["changes"] and not plan["network_activation"]
+print("PASS A06 network plan blocked without sharing the stock queue")
 assert before == ctl.inventory(conn) and jobs == conn.getJobs(which_jobs="all")
 assert config.read_bytes() == original and printers_file.read_bytes() == original_printers
 print("PASS NET-07 redacted capabilities on a private CUPS socket without mutations")

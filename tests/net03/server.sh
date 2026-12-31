@@ -183,7 +183,9 @@ Allow from [fd03:1::]/64
   </Limit>
 </Policy>
 EOF
-for queue in Unit Other; do
+queues=(Unit Other)
+if [[ ${1:-} == --isolated-queue ]]; then queues=(Unit); fi
+for queue in "${queues[@]}"; do
     cat >>/etc/cups/printers.conf <<EOF
 <Printer $queue>
 Info $queue
@@ -231,6 +233,10 @@ chmod 755 /tmp/bin/{filter/fixture-filter,backend/fixture}
 # Run cupsd as the unprivileged owner inside its own user namespace.
 scheduler() { unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd "$@"; }
 ln -s /usr/lib/cups/daemon /tmp/bin/daemon
+if [[ ${1:-} == --isolated-queue ]]; then
+    # shellcheck source=tests/net03/isolated.sh
+    source /tests/net03/isolated.sh
+fi
 scheduler -t >/tmp/syntax.log 2>&1 || { echo 'FAIL scheduler syntax'; exit 1; }
 start_scheduler() {
     unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd -f >>/tmp/scheduler.log 2>&1 &
@@ -284,7 +290,7 @@ conn = cups.Connection(host="/run/cups/cups.sock")
 for _ in range(80):
     jobs = conn.getJobs(which_jobs="all", requested_attributes=["job-id", "job-state"])
     if len(jobs) == int(sys.argv[1]) and all(
-            job["job-state"] == cups.IPP_JOB_COMPLETED for job in jobs.values()):
+            job.get("job-state") == cups.IPP_JOB_COMPLETED for job in jobs.values()):
         print(max(jobs))
         break
     time.sleep(.1)
@@ -313,10 +319,14 @@ for family in 4 6; do
     fi
     count=$((count + 1))
     job=$(completed_job "$count")
-    client "$trusted" "privacy$family" "$job"
-    printf 'FILTERED\n%%!PS-Adobe-3.0\n%%%%Pages: 1\nshowpage\n' >> /tmp/expected
-    cmp -s /tmp/expected /tmp/sink
-    echo "PASS A06 IPv$family completed job and exact filtered output"
+    client "$trusted" "privacy$family" "$job" "${#queues[@]}"
+    if [[ ${1:-} == --isolated-queue ]]; then
+        check_local "$count"
+    else
+        printf 'FILTERED\n%%!PS-Adobe-3.0\n%%%%Pages: 1\n72 72 72 72 rectfill\nshowpage\n' >> /tmp/expected
+        cmp -s /tmp/expected /tmp/sink
+    fi
+    echo "PASS A06 IPv$family completed job and verified filtered output"
 done
 client "$trusted" access
 client "$trusted" goodbye >/tmp/observer.out &
@@ -356,7 +366,6 @@ client "$denied" denied
 client "$trusted" authenticated
 share off
 client "$trusted" denied
-cmp -s /tmp/expected /tmp/sink
 python3 -IB - <<'PY'
 import base64
 from pathlib import Path
@@ -366,6 +375,13 @@ log = Path("/tmp/scheduler.log").read_bytes()
 assert credential and credential not in log and base64.b64encode(b"lab:" + credential) not in log
 print("PASS A13 fixture credential absent from scheduler log")
 PY
+if [[ ${1:-} == --isolated-queue ]]; then
+    check_local "$count"
+    if grep -Fq fixture-private-marker /tmp/local.log; then exit 1; fi
+    echo 'PASS A06 matching ZjStream except PJL clock and unchanged local queues after withdrawal'
+else
+    cmp -s /tmp/expected /tmp/sink
+fi
 if grep -Fq fixture-private-marker /tmp/scheduler.log; then
     echo 'FAIL A13 private marker in scheduler log'
     exit 1

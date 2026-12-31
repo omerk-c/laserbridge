@@ -4,9 +4,13 @@ set -euo pipefail
 export PATH=/usr/bin:/bin LC_ALL=C
 cd -- "$(dirname -- "$0")/.."
 [[ $EUID -ne 0 ]] || exit 1
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-raw-rejection && $1 != --stock-mime ) ]]; then
-    echo 'Usage: bash tests/net03_lab.sh [--require-raw-rejection | --stock-mime]' >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-raw-rejection && $1 != --stock-mime && $1 != --isolated-queue ) ]]; then
+    echo 'Usage: bash tests/net03_lab.sh [--require-raw-rejection | --stock-mime | --isolated-queue]' >&2
     exit 1
+fi
+if [[ ${1:-} == --isolated-queue && ( ! -x /usr/bin/gs || ! -x /usr/bin/foo2zjs ) ]]; then
+    echo 'SKIP: isolated queue requires Ghostscript and foo2zjs'
+    exit 77
 fi
 package=/var/cache/pacman/pkg/cups-2:2.4.21-1-x86_64.pkg.tar.zst
 if [[ ! -f $package || -L $package || $(pacman -Q cups) != 'cups 2:2.4.21-1' ]]; then

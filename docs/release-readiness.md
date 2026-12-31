@@ -35,13 +35,17 @@ bash tests/package_lab.sh
 bash tests/cups_lab.sh
 bash tests/net03_lab.sh --require-raw-rejection
 bash tests/net03_lab.sh --stock-mime
+bash tests/net03_lab.sh --isolated-queue
 ```
 
 The restricted scheduler must reject raw validation and complete the
 filtered PostScript tests. The stock control currently exits 2. A skipped
 fixture (77), a timeout or an unexpected failure leaves that gate open.
 Changing a working scheduler's global MIME database can disrupt other
-queues. Require an isolated solution that preserves existing conversions.
+queues. The [isolated queue experiment](queue-isolation.md) requires
+Ghostscript and foo2zjs. It verifies the route to a separate local
+scheduler for one fixed page. General client documents and physical
+output remain unverified.
 
 ## Trust and authorization
 

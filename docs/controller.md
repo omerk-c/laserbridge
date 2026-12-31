@@ -43,7 +43,13 @@ operation or a verified no-op. Exit 2 means blocked. Help is plain text.
 Queue names, URIs, network addresses and raw exceptions are omitted.
 Keep inputs and transaction identifiers private.
 
-Expect `plan` to report blockers. A proposed change is descriptive.
+Network plans leave `changes` empty. For local LaserBridge queues the
+controller checks the selected queue's format advertisement again against
+the same identity and configuration revision. A raw MIME type, including
+case variants and parameters, yields `raw_format_advertised`. A missing
+or negative advertisement leaves `raw_rejection_unverified`. Neither
+result permits direct sharing. See the [isolated queue experiment](queue-isolation.md).
+
 `--stage-only` with discovery off substitutes a privileged preflight for
 the future network checks. It cannot enable a listener or publish a service.
 
