@@ -31,6 +31,10 @@ For an additional [two-scheduler test](queue-isolation.md), run
 It compares the filtered device stream and verifies that the stock local
 queues remain unshared. Only the dedicated test scheduler accepts IPPS.
 
+The [single-page raster lab](raster-validation.md) uses
+`bash tests/net03_lab.sh --raster-queue` with subordinate UID and GID
+mappings. It checks two different documents and a scheduler restart.
+
 The [launcher](../tests/net03_lab.sh) creates a fresh private network
 and filesystem. The server and two client networks have no upstream route.
 The client mounts the public test certificates and a private copy of its

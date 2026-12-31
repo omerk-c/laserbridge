@@ -7,6 +7,9 @@ A missing advertisement cannot prove rejection. The
 proposed changes for network plans. The socket-only staging transaction
 retains its previous behavior.
 
+The [raster profile](raster-validation.md) separately tests variable
+pixel data, two service identities and duplicate handoff prevention.
+
 ## Reproduce the experiment
 
 Use the unprivileged [network lab](network-clients.md) prerequisites on

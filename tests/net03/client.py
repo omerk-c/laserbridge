@@ -16,6 +16,8 @@ import dns.message
 import dns.name
 import dns.rdatatype
 
+RASTER = os.getenv("LASERBRIDGE_RASTER") == "yes"
+FORMAT = "image/x-portable-bitmap" if RASTER else "application/postscript"
 HOST = "printlab.local"
 ADDRESSES = ("192.0.2.1", "fd03:1::1")
 PORT = 8631
@@ -72,7 +74,12 @@ def discover():
         assert key.lower() not in attrs, "duplicate TXT field"
         attrs[key.lower()] = value
     assert attrs[b"rp"] == PATH[1:].encode()
-    assert b"application/postscript" in attrs[b"pdl"].split(b",")
+    if RASTER:
+        pdl = attrs.get(b"pdl", b"").lower().split(b",")
+        assert b"application/vnd.cups-raw" not in pdl
+        print("PBM advertised via DNS-SD" if FORMAT.encode() in pdl else "PBM absent from DNS-SD")
+    else:
+        assert b"application/postscript" in attrs[b"pdl"].split(b",")
     address = resolved(srv.target.to_text(), "A")
     assert address.address == ADDRESSES[0]
     # Some schedulers also publish an IPP record on the TLS-only port.
@@ -210,8 +217,12 @@ def certificate_tests():
 def print_checks(family):
     if family == "4":
         certificate_tests()
-    Path("/tmp/page.ps").write_bytes(PAYLOAD)
-    result = subprocess.run(["ipptool", "-" + family, "-T", "4", "-t", "-f", "/tmp/page.ps",
+    Path("/tmp/unknown.bin").write_bytes(b"synthetic")
+    page = "/tmp/page.pbm" if RASTER else "/tmp/page.ps"
+    if not RASTER:
+        Path(page).write_bytes(PAYLOAD)
+    result = subprocess.run(["ipptool", "-" + family, "-T", "4", "-t", "-f", page,
+                             "-d", "page_format=" + FORMAT,
                              URI, "/tests/net03/print.test"], capture_output=True, timeout=25)
     if result.returncode:
         sys.exit("FAIL IPPS conformance checks on IPv" + family)
@@ -229,7 +240,10 @@ def print_checks(family):
 
 
 def mobile_formats(family):
-    for mime_type in ("application/pdf", "image/pwg-raster", "image/urf", "image/jpeg"):
+    formats = ["application/pdf", "image/pwg-raster", "image/urf", "image/jpeg"]
+    if RASTER:
+        formats.append("application/postscript")
+    for mime_type in formats:
         probe = subprocess.run([
             "ipptool", "-" + family, "-T", "4", "-t", "-d", "mobile_format=" + mime_type,
             URI, "/tests/net03/mobile-format.test",

@@ -46,7 +46,14 @@ cat >/tmp/bus.conf <<'EOF'
 <busconfig><type>system</type><listen>unix:path=/run/dbus/system_bus_socket</listen>
 <policy context="default"><allow user="*"/><allow own="*"/><allow receive_sender="*"/><allow send_destination="*"/></policy></busconfig>
 EOF
-unshare --user --map-user=1000 --map-group=1000 dbus-daemon --config-file=/tmp/bus.conf --fork
+network_user=(unshare --user --map-user=1000 --map-group=1000)
+if [[ ${1:-} == --raster-queue ]]; then
+    network_user=(setpriv --reuid 1000 --regid 1000 --clear-groups --no-new-privs)
+    chown -R 1000:1000 /run/{dbus,avahi-daemon} /etc/avahi
+    chmod 644 /tmp/bus.conf /etc/{passwd,group,hosts,hostname,machine-id}
+    chmod 755 /etc/avahi
+fi
+"${network_user[@]}" dbus-daemon --config-file=/tmp/bus.conf --fork
 cat >/etc/avahi/lab.conf <<'EOF'
 [server]
 host-name=printlab
@@ -59,7 +66,8 @@ publish-workstation=no
 [reflector]
 enable-reflector=no
 EOF
-unshare --user --map-user=1000 --map-group=1000 avahi-daemon -f /etc/avahi/lab.conf --no-chroot --no-drop-root --no-proc-title >/tmp/avahi.log 2>&1 &
+chmod 644 /etc/avahi/lab.conf
+"${network_user[@]}" avahi-daemon -f /etc/avahi/lab.conf --no-chroot --no-drop-root --no-proc-title >/tmp/avahi.log 2>&1 &
 avahi=$!
 # The namespace PID supervisor tears down both client namespaces and daemons.
 for _ in {1..80}; do
@@ -117,8 +125,8 @@ EOF
 if [[ ${1:-} == --stock-mime ]]; then
     echo 'Using stock MIME database (strict control)'
 else
-    echo 'Using isolated PostScript MIME database'
-    # Only the synthetic PostScript filter is available in this scheduler.
+    echo 'Using isolated MIME database'
+    # The raster profile replaces this database before starting CUPS.
     mkdir -p /tmp/data/mime
     printf 'application/postscript ps string(0,%%!)\n' >/tmp/data/mime/mime.types
     printf 'application/vnd.cups-postscript\n' >>/tmp/data/mime/mime.types
@@ -184,7 +192,9 @@ Allow from [fd03:1::]/64
 </Policy>
 EOF
 queues=(Unit Other)
-if [[ ${1:-} == --isolated-queue ]]; then queues=(Unit); fi
+raster=0
+if [[ ${1:-} == --raster-queue ]]; then raster=1; fi
+if [[ ${1:-} == --isolated-queue || $raster == 1 ]]; then queues=(Unit); fi
 for queue in "${queues[@]}"; do
     cat >>/etc/cups/printers.conf <<EOF
 <Printer $queue>
@@ -231,18 +241,24 @@ if [ "$#" -eq 6 ]; then cat "$6"; else cat; fi >> /tmp/sink
 EOF
 chmod 755 /tmp/bin/{filter/fixture-filter,backend/fixture}
 # Run cupsd as the unprivileged owner inside its own user namespace.
-scheduler() { unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd "$@"; }
+local_user=("${network_user[@]}")
+scheduler() { "${network_user[@]}" /tmp/usr/bin/cupsd "$@"; }
 ln -s /usr/lib/cups/daemon /tmp/bin/daemon
-if [[ ${1:-} == --isolated-queue ]]; then
+if (( raster )); then
+    # shellcheck source=tests/net03/raster.sh
+    source /tests/net03/raster.sh
+fi
+if (( ${#queues[@]} == 1 )); then
     # shellcheck source=tests/net03/isolated.sh
     source /tests/net03/isolated.sh
 fi
 scheduler -t >/tmp/syntax.log 2>&1 || { echo 'FAIL scheduler syntax'; exit 1; }
 start_scheduler() {
-    unshare --user --map-user=1000 --map-group=1000 /tmp/usr/bin/cupsd -f >>/tmp/scheduler.log 2>&1 &
+    "${network_user[@]}" /tmp/usr/bin/cupsd -f >>/tmp/scheduler.log 2>&1 &
     scheduler_pid=$!
     for _ in {1..80}; do [[ -S /run/cups/cups.sock ]] && break; sleep .05; done
     kill -0 "$scheduler_pid"
+    if (( raster )); then check_services; fi
     test -S /run/cups/cups.sock
 }
 start_scheduler
@@ -254,8 +270,14 @@ AllowAnyRoot No
 EOF
 client() {
     local -a extra=()
+    if (( raster )); then
+        extra+=(--setenv LASERBRIDGE_RASTER yes)
+        if [[ $2 == print4 || $2 == print6 ]]; then
+            extra+=(--ro-bind "/tmp/$2.pbm" /tmp/page.pbm)
+        fi
+    fi
     if [[ $2 == authenticated ]]; then
-        extra=(--ro-bind /tmp/fixture-credential /tmp/fixture-credential)
+        extra+=(--ro-bind /tmp/fixture-credential /tmp/fixture-credential)
     fi
     nsenter -n -t "$1" bwrap --die-with-parent --ro-bind /usr /usr \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -267,7 +289,7 @@ client() {
         --setenv LASERBRIDGE_DISPOSABLE_CLIENT yes /usr/bin/python3 -IB /tests/net03/client.py "${@:2}"
 }
 share() {
-    unshare --user --map-user=1000 --map-group=1000 python3 -IB - "$1" <<'PY'
+    "${network_user[@]}" python3 -IB - "$1" <<'PY'
 import cups, sys
 conn = cups.Connection(host="/run/cups/cups.sock")
 # Revoke access before withdrawing discovery. The sharing flag alone
@@ -284,7 +306,7 @@ PY
 # Remote clients have no authenticated identity. Only the local observer
 # may read job state, including the job ID used for the denial test.
 completed_job() {
-    unshare --user --map-user=1000 --map-group=1000 python3 -IB - "$1" <<'PY'
+    "${network_user[@]}" python3 -IB - "$1" <<'PY'
 import cups, sys, time
 conn = cups.Connection(host="/run/cups/cups.sock")
 for _ in range(80):
@@ -320,7 +342,7 @@ for family in 4 6; do
     count=$((count + 1))
     job=$(completed_job "$count")
     client "$trusted" "privacy$family" "$job" "${#queues[@]}"
-    if [[ ${1:-} == --isolated-queue ]]; then
+    if (( ${#queues[@]} == 1 )); then
         check_local "$count"
     else
         printf 'FILTERED\n%%!PS-Adobe-3.0\n%%%%Pages: 1\n72 72 72 72 rectfill\nshowpage\n' >> /tmp/expected
@@ -358,7 +380,20 @@ printf 'auth required pam_unix.so\naccount required pam_unix.so\n' >/etc/pam.d/c
     grep -v '^lab:' /etc/passwd
 } >/tmp/new-passwd
 mv /tmp/new-passwd /etc/passwd
+if (( raster )); then
+    chgrp 1000 /etc/passwd /etc/pam.d/cups
+    chmod 440 /etc/passwd /etc/pam.d/cups
+    chown 1000:1000 /etc/cups/ssl/printlab.local.{crt,key}
+    chmod 755 /etc/pam.d
+fi
 start_scheduler
+if (( raster )); then
+    test -f "/run/ingress/sent-$job"
+    { printf 'FILTERED\n'; cat print6.pbm; } >replay
+    refuse_input 1 "$job" <replay
+    check_local "$count"
+    echo 'PASS A08 no repeat handoff after ingress restart'
+fi
 client "$trusted" rotated
 client "$trusted" denied
 share authenticated
@@ -375,7 +410,7 @@ log = Path("/tmp/scheduler.log").read_bytes()
 assert credential and credential not in log and base64.b64encode(b"lab:" + credential) not in log
 print("PASS A13 fixture credential absent from scheduler log")
 PY
-if [[ ${1:-} == --isolated-queue ]]; then
+if (( ${#queues[@]} == 1 )); then
     check_local "$count"
     if grep -Fq fixture-private-marker /tmp/local.log; then exit 1; fi
     echo 'PASS A06 matching ZjStream except PJL clock and unchanged local queues after withdrawal'
