@@ -12,7 +12,7 @@ the USB regression fix and remaining limitations.
 Use an ordinary account on an Arch x86-64 test system. The lab needs
 unprivileged nested user and network namespaces, virtual Ethernet support,
 IPv6, Bubblewrap, util-linux, iproute2, libarchive, coreutils, D-Bus, Avahi,
-OpenSSL, Python, pycups and dnspython. Use the distribution's CUPS tools
+OpenSSL, Python, pycups, dnspython and PAM with pam_unix. Use the distribution's CUPS tools
 and matching cached `cups` package (epoch 2, version 2.4.21-1).
 The launcher extracts the scheduler into a temporary filesystem.
 
@@ -88,6 +88,25 @@ addresses and certificates exist only inside the lab.
    a server restart. Discard test queues and test trust anchors with the
    disposable clients.
 
+## Renewal and optional authentication
+
+After withdrawal the launcher stops only the isolated scheduler. It issues
+a new key and certificate under the same test CA, then restarts the
+scheduler. The Python client validates the chain and address and compares
+the full leaf against a provisioned copy. It rejects the previous match
+after renewal and accepts the new approved copy on IPv4 and IPv6. This
+pin check is specific to the test client. Production clients require a
+separately trusted way to distribute approved replacements.
+
+A second CUPS policy restricts validation to one temporary account over
+IPPS. The excluded network still receives a denial. On the trusted
+network, CUPS challenges an anonymous request and accepts authenticated
+Validate-Job. An authenticated Get-Jobs remains forbidden. The lab
+revokes the policy and checks that these probes produced no extra
+output. The disposable PAM data and random credential disappear with
+the namespace. The test checks the scheduler warning log for the
+credential and its Basic encoding without emitting the log.
+
 ## Observed limits
 
 | Gate | Evidence in this lab | Remaining work |
@@ -95,7 +114,7 @@ addresses and certificates exist only inside the lab.
 | A05 | IPPS submission succeeded on both families. The excluded client received HTTP 403 on Validate-Job. The trusted client received 403 on the administration and control queue paths. | See NET-04 for operation and target URI checks. Test job ownership, firewall scope and address changes separately. |
 | A06 | Five client checks per family passed with a separate local completion check. Unsupported MIME validation and submission were rejected. The test sink received the exact filtered bytes. [Raw validation](../tests/net03/raw.test) was rejected only in the restricted profile. | Require raw rejection before release. Verify PDF, raster, copies, privacy and real conversion separately. |
 | A07 | IPv4 multicast was silent before sharing and on the excluded link. The trusted client resolved a single IPPS instance and observed withdrawal. | IPv6 multicast, OS discovery UI, restart and cache behavior remain untested. |
-| A14 | The lab trusted its issued certificate. Python TLS checks rejected an unknown issuer and a wrong hostname. The IPv4 listener refused plaintext. OpenSSL rejected the expired leaf at a simulated verification time. | Exercise certificate replacement, client-specific trust stores and renewal. |
+| A14 | The lab trusted its issued certificate. Python TLS checks rejected an unknown issuer and a wrong hostname. The IPv4 listener refused plaintext. OpenSSL rejected the expired leaf at a simulated verification time. | NET-08 verified replacement with the Python lab client. Check renewal on each real client and test recovery with the deployed trust store. |
 
 Keep the test policy confined to this fixture. It targets a single synthetic
 destination, uses a private D-Bus instance and denies remote job queries.

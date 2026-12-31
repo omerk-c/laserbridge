@@ -11,7 +11,15 @@ permissions:
 
 jobs:
   offline:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,7 +38,10 @@ jobs:
                       or path.name.startswith(".env") or "hesaplar" in path.parts):
                   raise SystemExit("Unexpected private or binary input")
           PY
+      - name: Verify native architecture
+        run: test "$(uname -m)" = "${{ matrix.machine }}"
       - name: Lint shell scripts
+        if: matrix.machine == 'x86_64'
         run: |
           shellcheck -x --severity=warning laserbridge tools/*.sh tests/*.sh tests/net03/*.sh
           # makepkg reads metadata and defines the source and package directories.
@@ -39,6 +50,21 @@ jobs:
         run: timeout -k 5s 90s bash tools/test.sh
       - name: Stage package and exercise backend discovery
         run: timeout -k 5s 30s bash tools/check-package.sh
+      - name: Debian 12 offline regressions and package staging
+        # Official Python 3.13 slim Bookworm multi-platform index.
+        env:
+          IMAGE: python@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
+        run: |
+          timeout -k 5s 150s docker run --rm --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,nosuid,nodev,size=128m \
+            --volume "$GITHUB_WORKSPACE:/source:ro" --workdir /source \
+            "$IMAGE" bash -ec '
+              test "$(uname -m)" = "${{ matrix.machine }}"
+              test "$(cat /etc/debian_version | cut -d. -f1)" = 12
+              bash tools/test.sh
+              bash tools/check-package.sh
+            '
       - name: Record separate release gates
         run: |
           echo 'SKIP Arch CUPS labs need a pinned package and nested namespaces.'

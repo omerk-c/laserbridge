@@ -1,4 +1,5 @@
 """Private NET-03 lab client. Endpoints and requests are fixed synthetic fixtures."""
+import base64
 import http.client
 import io
 import os
@@ -115,7 +116,33 @@ def goodbye():
     raise AssertionError("missing IPPS withdrawal")
 
 
-def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=None):
+def check_leaf(conn, certificate):
+    """Match the provisioned leaf after platform CA and hostname checks."""
+    expected = ssl.PEM_cert_to_DER_cert(Path(certificate).read_text())
+    if conn.sock.getpeercert(binary_form=True) != expected:
+        raise ssl.CertificateError("unapproved certificate replacement")
+
+
+def check_rotation(rotated):
+    for host in ADDRESSES:
+        conn = http.client.HTTPSConnection(host, PORT, context=tls(), timeout=4)
+        try:
+            conn.connect()
+            try:
+                check_leaf(conn, "/tmp/original.crt")
+            except ssl.CertificateError:
+                if not rotated:
+                    raise
+            else:
+                assert not rotated, "old certificate still accepted"
+            check_leaf(conn, "/etc/cups/ssl/printlab.local.crt")
+        finally:
+            conn.close()
+    if rotated:
+        print("PASS A14 previous leaf rejected and approved renewal verified on IPv4 and IPv6")
+
+
+def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=None, auth=None):
     conn = http.client.HTTPSConnection(host, PORT, context=tls(), timeout=4)
     try:
         if path == PATH:
@@ -127,14 +154,26 @@ def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=
                                               "job-id", [job]))
             buffer = io.BytesIO()
             request.writeIO(buffer.write)
-            conn.request("POST", path, buffer.getvalue(),
-                         {"Content-Type": "application/ipp", "Host": HOST})
+            headers = {"Content-Type": "application/ipp", "Host": HOST}
+            if auth == "approved":
+                conn.connect()
+                check_leaf(conn, "/etc/cups/ssl/printlab.local.crt")
+                credential = Path("/tmp/fixture-credential").read_bytes().strip()
+                headers["Authorization"] = "Basic " + base64.b64encode(b"lab:" + credential).decode()
+            conn.request("POST", path, buffer.getvalue(), headers)
         else:
             conn.request("GET", path, headers={"Host": HOST})
         response = conn.getresponse()
         status = response.status
-        assert b"fixture-private-marker" not in response.read()
-        assert status == (403 if denied else 200), (operation, status)
+        body = response.read()
+        assert b"fixture-private-marker" not in body
+        if auth == "challenge":
+            assert status == 401 and response.getheader("WWW-Authenticate", "").startswith("Basic ")
+        else:
+            assert status == (403 if denied else 200), (operation, status)
+        if auth == "approved" and not denied:
+            assert response.getheader("Content-Type") == "application/ipp"
+            assert len(body) >= 8 and int.from_bytes(body[2:4], "big") == cups.IPP_STATUS_OK
     finally:
         conn.close()
 
@@ -200,7 +239,15 @@ if __name__ == "__main__":
     if os.getenv("LASERBRIDGE_DISPOSABLE_CLIENT") != "yes":
         sys.exit("Use bash tests/net03_lab.sh")
     mode = sys.argv[1]
-    if mode == "discover":
+    if mode in ("original", "rotated"):
+        check_rotation(mode == "rotated")
+    elif mode == "authenticated":
+        for host in ADDRESSES:
+            access(host, PATH, False, auth="challenge")
+            access(host, PATH, False, auth="approved")
+            access(host, PATH, True, cups.IPP_OP_GET_JOBS, auth="approved")
+        print("PASS A05 IPPS challenge, authenticated validation and job privacy")
+    elif mode == "discover":
         discover()
     elif mode in ("absent", "withdrawn"):
         if mode == "withdrawn":

@@ -19,6 +19,7 @@ exec timeout -k 5s 90s bwrap --unshare-all --die-with-parent --new-session \
     --ro-bind "$PWD/laserbridge" /source/laserbridge --ro-bind "$PWD/tools" /source/tools \
     --ro-bind "$PWD/VERSION" /source/VERSION --chdir /tmp --clearenv \
     --setenv HOME /tmp --setenv LC_ALL C --setenv PATH /usr/bin:/bin \
+    --setenv SOURCE_DATE_EPOCH 1704067200 \
     /usr/bin/unshare --user --map-root-user /bin/bash -se <<'LAB'
 set -euo pipefail
 trap 'echo "FAIL A12 at isolated script line $LINENO" >&2' ERR
@@ -63,21 +64,37 @@ provides = foo2zjs
 INFO
 bsdtar -cf fixture.pkg.tar .PKGINFO
 pacman -U --noconfirm fixture.pkg.tar >/tmp/provider.log 2>&1
-cd /tmp/build
-cp /source/{PKGBUILD,LICENSE,laserbridge} .
 build() {
     unshare --user --map-user=1000 --map-group=1000 makepkg "$@"
 }
-build --verifysource >verify.log 2>&1
-build --printsrcinfo >metadata 2>metadata.log
-grep -Eq '^[[:space:]]*depends = foo2zjs$' metadata
-grep -Eq '^[[:space:]]*license = MIT$' metadata
-grep -Fqx "$(printf '\tpkgver = %s' "$(</source/VERSION)")" metadata
-build --noconfirm --cleanbuild >build.log 2>&1
+# makepkg records both absolute directories in .BUILDINFO. Recreate the
+# same path with fresh sources, different mtimes and no previous output.
+build_package() {
+    cd /tmp/build
+    cp /source/{PKGBUILD,LICENSE,laserbridge} .
+    touch -d "@$1" PKGBUILD LICENSE laserbridge
+    build --verifysource >verify.log 2>&1
+    build --printsrcinfo >metadata 2>metadata.log
+    grep -Eq '^[[:space:]]*depends = foo2zjs$' metadata
+    grep -Eq '^[[:space:]]*license = MIT$' metadata
+    grep -Fqx "$(printf '\tpkgver = %s' "$(</source/VERSION)")" metadata
+    build --noconfirm --cleanbuild >build.log 2>&1
+    local packages=(laserbridge-backend-*.pkg.tar.zst)
+    [[ ${#packages[@]} == 1 && -f ${packages[0]} ]]
+    pkg=${packages[0]}
+    bsdtar -xOf "$pkg" .PKGINFO | grep -Fx "builddate = $SOURCE_DATE_EPOCH" >/dev/null
+}
+build_package 1704153600
+first_pkg=$pkg
+cd /tmp
+mv build first
+mkdir build
+build_package 1735689600
+[[ $pkg == "$first_pkg" ]]
+cmp -s /tmp/first/metadata metadata
+cmp -s "/tmp/first/$pkg" "$pkg" || { echo 'FAIL package bytes differ'; exit 1; }
 echo 'PASS nonroot makepkg, checksums and source metadata with synthetic dependencies'
-packages=(laserbridge-backend-*.pkg.tar.zst)
-[[ ${#packages[@]} == 1 && -f ${packages[0]} ]]
-pkg=${packages[0]}
+echo 'PASS identical source metadata and compressed archives across two clean builds'
 pacman -Qlpq "$pkg" | grep -v '/$' | sort >contents
 printf '%s\n' "$backend" "$license" | diff -u - contents
 
