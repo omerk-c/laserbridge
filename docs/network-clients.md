@@ -26,6 +26,11 @@ bash tests/net03_lab.sh --require-raw-rejection
 bash tests/net03_lab.sh --stock-mime
 ```
 
+For an additional [two-scheduler test](queue-isolation.md), run
+`bash tests/net03_lab.sh --isolated-queue` with Ghostscript and foo2zjs.
+It compares the filtered device stream and verifies that the stock local
+queues remain unshared. Only the dedicated test scheduler accepts IPPS.
+
 The [launcher](../tests/net03_lab.sh) creates a fresh private network
 and filesystem. The server and two client networks have no upstream route.
 The client mounts the public test certificates and a private copy of its
