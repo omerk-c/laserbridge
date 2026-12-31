@@ -9,7 +9,7 @@
     STATUS successful-ok
     EXPECT uri-security-supported WITH-VALUE tls
     EXPECT printer-uri-supported
-    EXPECT document-format-supported WITH-VALUE application/postscript
+    EXPECT document-format-supported WITH-VALUE $page_format
     EXPECT operations-supported WITH-VALUE 2
     EXPECT media-supported
     EXPECT copies-supported
@@ -32,27 +32,27 @@
     ATTR naturalLanguage attributes-natural-language en
     ATTR uri printer-uri $uri
     ATTR mimeMediaType document-format application/x-net03-unsupported
-    FILE $filename
+    FILE /tmp/unknown.bin
     STATUS client-error-document-format-not-supported
 }
 {
-    NAME "Validate synthetic PostScript"
+    NAME "Validate synthetic page"
     OPERATION Validate-Job
     GROUP operation-attributes-tag
     ATTR charset attributes-charset utf-8
     ATTR naturalLanguage attributes-natural-language en
     ATTR uri printer-uri $uri
-    ATTR mimeMediaType document-format application/postscript
+    ATTR mimeMediaType document-format $page_format
     STATUS successful-ok
 }
 {
-    NAME "Submit synthetic PostScript"
+    NAME "Submit synthetic page"
     OPERATION Print-Job
     GROUP operation-attributes-tag
     ATTR charset attributes-charset utf-8
     ATTR naturalLanguage attributes-natural-language en
     ATTR uri printer-uri $uri
-    ATTR mimeMediaType document-format application/postscript
+    ATTR mimeMediaType document-format $page_format
     ATTR name job-name fixture-private-marker
     FILE $filename
     STATUS successful-ok
