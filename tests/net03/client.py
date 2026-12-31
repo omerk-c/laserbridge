@@ -185,6 +185,17 @@ def print_checks(family):
         sys.exit("FAIL raw format validation probe")
 
 
+def mobile_formats(family):
+    for mime_type in ("application/pdf", "image/pwg-raster", "image/urf", "image/jpeg"):
+        probe = subprocess.run([
+            "ipptool", "-" + family, "-T", "4", "-t", "-d", "mobile_format=" + mime_type,
+            URI, "/tests/net03/mobile-format.test",
+        ], capture_output=True, timeout=8)
+        if probe.returncode:
+            sys.exit("FAIL NET-07 restricted mobile-format validation on IPv" + family)
+    print("PASS NET-07 IPv" + family + " rejected PDF, PWG Raster, URF and JPEG validation")
+
+
 if __name__ == "__main__":
     if os.getenv("LASERBRIDGE_DISPOSABLE_CLIENT") != "yes":
         sys.exit("Use bash tests/net03_lab.sh")
@@ -197,6 +208,8 @@ if __name__ == "__main__":
         absent()
     elif mode in ("print4", "print6"):
         print_checks(mode[-1])
+    elif mode in ("mobile4", "mobile6"):
+        mobile_formats(mode[-1])
     elif mode in ("privacy4", "privacy6"):
         host = ADDRESSES[0 if mode == "privacy4" else 1]
         access(host, PATH, True, cups.IPP_OP_GET_JOBS)

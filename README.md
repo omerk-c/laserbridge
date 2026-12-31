@@ -108,3 +108,9 @@ client networks with synthetic queues. The stock MIME database still
 permits raw format validation. A restricted test database rejects it.
 **Network release remains blocked.** See the [NET-04 security review](docs/security-review.md)
 for regression results, CI coverage and remaining risks.
+
+
+Use `laserbridgectl capabilities --queue Unit` to inspect the formats and
+IPP operations advertised by a local queue. See the
+[mobile validation guide](docs/mobile-validation.md) for client tests and
+the local management boundary.

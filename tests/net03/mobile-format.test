@@ -1,0 +1,10 @@
+{
+    NAME "Require the PostScript-only profile to reject a mobile format"
+    OPERATION Validate-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR mimeMediaType document-format $mobile_format
+    STATUS client-error-document-format-not-supported
+}
