@@ -53,19 +53,8 @@
     ATTR naturalLanguage attributes-natural-language en
     ATTR uri printer-uri $uri
     ATTR mimeMediaType document-format application/postscript
+    ATTR name job-name fixture-private-marker
     FILE $filename
     STATUS successful-ok
     EXPECT job-id OF-TYPE integer
-}
-{
-    NAME "Observe completed state"
-    OPERATION Get-Job-Attributes
-    GROUP operation-attributes-tag
-    ATTR charset attributes-charset utf-8
-    ATTR naturalLanguage attributes-natural-language en
-    ATTR uri printer-uri $uri
-    ATTR integer job-id $job-id
-    ATTR keyword requested-attributes job-state
-    STATUS successful-ok
-    EXPECT job-state WITH-VALUE 9 REPEAT-NO-MATCH REPEAT-LIMIT 8
 }

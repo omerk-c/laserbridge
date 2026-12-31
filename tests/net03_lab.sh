@@ -4,8 +4,8 @@ set -euo pipefail
 export PATH=/usr/bin:/bin LC_ALL=C
 cd -- "$(dirname -- "$0")/.."
 [[ $EUID -ne 0 ]] || exit 1
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-raw-rejection ) ]]; then
-    echo 'Usage: bash tests/net03_lab.sh [--require-raw-rejection]' >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-raw-rejection && $1 != --stock-mime ) ]]; then
+    echo 'Usage: bash tests/net03_lab.sh [--require-raw-rejection | --stock-mime]' >&2
     exit 1
 fi
 package=/var/cache/pacman/pkg/cups-2:2.4.21-1-x86_64.pkg.tar.zst

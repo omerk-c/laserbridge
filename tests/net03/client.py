@@ -115,21 +115,26 @@ def goodbye():
     raise AssertionError("missing IPPS withdrawal")
 
 
-def access(host, path, denied):
+def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=None):
     conn = http.client.HTTPSConnection(host, PORT, context=tls(), timeout=4)
     try:
         if path == PATH:
-            request = cups.IPPRequest(cups.IPP_OP_VALIDATE_JOB)
+            request = cups.IPPRequest(operation)
             request.add(cups.IPPAttribute(cups.IPP_TAG_OPERATION, cups.IPP_TAG_URI,
-                                          "printer-uri", [URI]))
+                                          "printer-uri", [uri]))
+            if job is not None:
+                request.add(cups.IPPAttribute(cups.IPP_TAG_OPERATION, cups.IPP_TAG_INTEGER,
+                                              "job-id", [job]))
             buffer = io.BytesIO()
             request.writeIO(buffer.write)
             conn.request("POST", path, buffer.getvalue(),
                          {"Content-Type": "application/ipp", "Host": HOST})
         else:
             conn.request("GET", path, headers={"Host": HOST})
-        status = conn.getresponse().status
-        assert status == (403 if denied else 200), status
+        response = conn.getresponse()
+        status = response.status
+        assert b"fixture-private-marker" not in response.read()
+        assert status == (403 if denied else 200), (operation, status)
     finally:
         conn.close()
 
@@ -167,7 +172,7 @@ def print_checks(family):
                              URI, "/tests/net03/print.test"], capture_output=True, timeout=25)
     if result.returncode:
         sys.exit("FAIL IPPS conformance checks on IPv" + family)
-    print("PASS IPP capabilities, format validation, submission and job status")
+    print("PASS IPP capabilities, format validation, and submission")
     # This check makes no submission. Treat acceptance of raw input as a
     # release blocker even if the synthetic PostScript path works.
     raw = subprocess.run(["ipptool", "-" + family, "-T", "4", "-t",
@@ -192,10 +197,18 @@ if __name__ == "__main__":
         absent()
     elif mode in ("print4", "print6"):
         print_checks(mode[-1])
+    elif mode in ("privacy4", "privacy6"):
+        host = ADDRESSES[0 if mode == "privacy4" else 1]
+        access(host, PATH, True, cups.IPP_OP_GET_JOBS)
+        access(host, PATH, True, cups.IPP_OP_GET_JOB_ATTRIBUTES, job=int(sys.argv[2]))
+        access(host, PATH, True, cups.IPP_OP_CREATE_JOB)
+        access(host, PATH, True, cups.IPP_OP_PAUSE_PRINTER)
+        access(host, PATH, True, uri=f"ipps://{HOST}:{PORT}/printers/Other")
+        print("PASS A05/A13 restricted IPP operations and alternate queue denied")
     elif mode == "denied":
         for host in ADDRESSES:
             access(host, PATH, True)
-        print("PASS excluded IPv4 and IPv6 sources received HTTP 403")
+        print("PASS IPv4 and IPv6 validation requests denied with HTTP 403")
     elif mode == "access":
         for host in ADDRESSES:
             access(host, PATH, False)
