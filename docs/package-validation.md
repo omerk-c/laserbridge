@@ -55,7 +55,14 @@ the host backend, firmware and package hooks. Its configuration, package
 database, build directory and installation destinations are temporary.
 A namespace-local administrator handles only the disposable database.
 A separate unprivileged identity runs [makepkg](https://man.archlinux.org/man/makepkg.8.en)
-for source verification, generated source metadata and a clean build.
+for source verification, generated source metadata and two clean builds.
+The lab fixes `SOURCE_DATE_EPOCH` at 1704067200, varies the source file
+timestamps and recreates the same absolute build path because makepkg
+records paths in `.BUILDINFO`. The second build starts in an empty
+directory. It must produce identical metadata and compressed package
+bytes before any package installation test. The fixture epoch is a test
+constant. For release builds record the actual source revision timestamp,
+toolchain, package database and build path.
 The only provider is a metadata fixture covering the declared dependencies. Local
 unsigned packages are accepted only inside the private lab. No artifact
 is retained for deployment.
@@ -63,6 +70,7 @@ is retained for deployment.
 | Check | Result in the isolated Arch lab |
 | --- | --- |
 | Source and package | PASS. Checksums, version, MIT marker and filter dependency checked. The archive contained exactly the backend and license as files. |
+| Repeat build | PASS. The source metadata, archive name and complete compressed archive matched with different source timestamps in the same isolated environment. |
 | Collision | PASS. The default manual install and pacman refused to overwrite an unmanaged file. |
 | Installation | PASS. Owner recorded, bytes matched, namespace UID/GID 0 and modes 0700 and 0644 verified. |
 | Manual tools | PASS. Replacement and removal of the managed file were blocked. Ownership remained detectable after moving the file aside. |

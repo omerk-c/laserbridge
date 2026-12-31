@@ -114,3 +114,6 @@ Use `laserbridgectl capabilities --queue Unit` to inspect the formats and
 IPP operations advertised by a local queue. See the
 [mobile validation guide](docs/mobile-validation.md) for client tests and
 the local management boundary.
+
+The [release readiness guide](docs/release-readiness.md) lists the Linux
+test matrix, IPPS trust checks and remaining hardware and network gates.
