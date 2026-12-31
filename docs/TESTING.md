@@ -1,18 +1,67 @@
 # Validation checklist
 
-Automated tests use temporary fixture files and stub commands; no root, USB or print jobs are involved. Ghostscript checks the provided A4 PostScript page with the nullpage device.
+Run offline tests first. The following commands use synthetic inputs and
+discard rendered output. They send no jobs.
 
-Run: `python3 -m unittest discover -s tests -v` and `gs -dSAFER -dBATCH -dNOPAUSE -sDEVICE=nullpage tests/a4-test.ps`.
+```sh
+python3 -B -m unittest discover -s tests -v
+gs -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=nullpage tests/a4-test.ps tests/multipage-test.ps
+```
 
-Local v1.0.0 verification: 13/13 mock/discovery tests passed, Bash syntax passed, A4 nullpage render passed, package recipe staging and hashes passed. The native Arch makepkg build and real installation/removal were not run in the Debian-based build environment.
+The original 1.0.0 build passed 13 backend tests and a nullpage render.
+See the [package lab](package-validation.md) for the separate A12 checks.
+A rendered page or a successful USB write cannot establish physical success.
 
-Hardware acceptance (NOT RUN for v1.0.0 in the build environment):
-- Verify the USB VID/PID, correct firmware with legitimate provenance, and CUPS queue.
-- Power-cycle printer three times; verify firmware loads and another job does not unnecessarily reload it.
-- Print the A4 page at actual size using `LC_ALL=C lp -d LaserBridge1018 -o media=A4 -o sides=one-sided tests/a4-test.ps`. The marked horizontal edge should measure 100 mm.
-- Print a multi-page PDF; verify count, order, scale, and legibility.
-- Check unplug/reconnect and reboot recovery; check that the wrong USB printer is never selected.
-- Verify the existing queue and unrelated devices remain unchanged after uninstall.
-- Never share raw CUPS logs, serial numbers or job titles publicly.
+## Manual gates
 
-A successful mocked transfer or nullpage render is not a physical print test. Partial transfers and retries can duplicate output.
+**A09–A11 remain NOT TESTED.** Obtain separate approval for each physical
+test session, power action or system change. Do not replace a working
+backend for validation. Verify the installed build and its owner first.
+Results from a different installed version apply only to that version.
+Use one printer, one known local queue and an empty job list. Stop on
+ambiguous identity, unexpected jobs, partial output or a configuration
+change. Reconcile output before any retry.
+
+### A09 — Local A4 and sequence
+
+1. Confirm the expected printer, approved firmware provenance, A4 paper,
+   local USB route and matching filter and PPD. Keep identifying values
+   private. Record a baseline without altering defaults.
+2. With approval, submit one copy of [the A4 reference](../tests/a4-test.ps)
+   through the selected local queue at actual size. Check the frame,
+   fine lines, grayscale, bottom edge and text. Measure the marked 100 mm
+   edge with a ruler and record the actual measurement.
+3. After confirming the first result, use [the three-page sequence](../tests/multipage-test.ps)
+   for an approved multi-page run. To exercise PDF conversion, first create a
+   disposable local PDF in a private directory using Ghostscript's pdfwrite
+   device. Verify exactly three A4 pages before submitting. Check labels
+   1, 2 and 3, matching bar counts, tick spacing, legibility and no missing
+   or duplicate sheets. Remove temporary files after the test.
+
+### A10 — Windows and Linux clients
+
+Keep this gate blocked until the network policy and format restrictions
+have been validated for the real filter chain. Use an isolated trusted
+network with verified IPPS certificates and an explicitly selected queue.
+Test Windows and Linux independently. Record client version, selected
+format, discovery or manual setup, physical output and cleanup for each.
+Stop if trust checks fail or a client requires a blocked operation.
+
+### A11 — Power and recovery
+
+Schedule each interruption separately. With no pending jobs, check
+three printer power cycles, a USB disconnect and reconnect, and a host
+reboot. Verify the same target, preserved local settings and firmware
+readiness after each event. An approved follow-up print should complete
+once. Do not disconnect during a production job or replay uncertain output.
+
+## Sanitized evidence
+
+| Gate | Build and environment | Expected | Observed | Decision |
+| --- | --- | --- | --- | --- |
+| A09 | Installed version, OS, media | One reference, 100 mm edge, three sequential pages | Pending | NOT TESTED |
+| A10 | Client OS and format per run | Verified IPPS and correct output | Pending network gates | BLOCKED |
+| A11 | Installed version and interruption type | Local queue preserved, no replay | Pending | NOT TESTED |
+
+Store only sanitized results. Omit serials, addresses, queue and job names,
+user identifiers, system paths, raw logs, documents and firmware.
