@@ -22,7 +22,7 @@ PORT = 8631
 PATH = "/printers/Unit"
 URI = f"ipps://{HOST}:{PORT}{PATH}"
 SERVICE = "_ipps._tcp.local."
-PAYLOAD = b"%!PS-Adobe-3.0\n%%Pages: 1\nshowpage\n"
+PAYLOAD = b"%!PS-Adobe-3.0\n%%Pages: 1\n72 72 72 72 rectfill\nshowpage\n"
 
 
 def records(name, kind):
@@ -142,7 +142,8 @@ def check_rotation(rotated):
         print("PASS A14 previous leaf rejected and approved renewal verified on IPv4 and IPv6")
 
 
-def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=None, auth=None):
+def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=None, auth=None,
+           missing=False):
     conn = http.client.HTTPSConnection(host, PORT, context=tls(), timeout=4)
     try:
         if path == PATH:
@@ -167,7 +168,10 @@ def access(host, path, denied, operation=cups.IPP_OP_VALIDATE_JOB, uri=URI, job=
         status = response.status
         body = response.read()
         assert b"fixture-private-marker" not in body
-        if auth == "challenge":
+        if missing:
+            assert denied and status == 200 and response.getheader("Content-Type") == "application/ipp"
+            assert len(body) >= 8 and int.from_bytes(body[2:4], "big") == cups.IPP_STATUS_ERROR_NOT_FOUND
+        elif auth == "challenge":
             assert status == 401 and response.getheader("WWW-Authenticate", "").startswith("Basic ")
         else:
             assert status == (403 if denied else 200), (operation, status)
@@ -263,7 +267,8 @@ if __name__ == "__main__":
         access(host, PATH, True, cups.IPP_OP_GET_JOB_ATTRIBUTES, job=int(sys.argv[2]))
         access(host, PATH, True, cups.IPP_OP_CREATE_JOB)
         access(host, PATH, True, cups.IPP_OP_PAUSE_PRINTER)
-        access(host, PATH, True, uri=f"ipps://{HOST}:{PORT}/printers/Other")
+        access(host, PATH, True, uri=f"ipps://{HOST}:{PORT}/printers/Other",
+               missing=sys.argv[3] == "1")
         print("PASS A05/A13 restricted IPP operations and alternate queue denied")
     elif mode == "denied":
         for host in ADDRESSES:
