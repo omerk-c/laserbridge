@@ -19,7 +19,7 @@ sudo systemctl restart cups.service
 LC_ALL=C lpinfo -v
 ```
 
-http://localhost:631/admin üzerinden laserbridge:/1018 cihazı ile HP LaserJet 1018 Foomatic/foo2zjs-z1 modelini seç. Kuyruk adı LaserBridge1018 olabilir.
+http://localhost:631/admin üzerinden laserbridge:/1018 cihazı ile HP LaserJet 1018 Foomatic/foo2zjs-z1 modelini seç. Kuyruk adı LaserBridge1018 olabilir. Birden fazla 1018 bağlıysa yerel kuyruğu [USB portuna bağla](usb-profiles.md).
 
 Teşhis: `bash tools/diagnose.sh` (sistem değişikliği yapmaz).
 Türkçe yerel ayarında CUPS yazıcı listeleme sorunu varsa `LC_ALL=C.UTF-8 lpstat -t` ile test et. Uygulamanın tamamen yeni sürecinde aynı ortamı kullan. CUPS #1884 numaralı hata kaydını incele.

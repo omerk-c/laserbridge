@@ -13,7 +13,7 @@ Keep local results private.
 
 ```sh
 pacman -Qo -- /usr/lib/cups/backend/laserbridge
-pacman -T bash cups coreutils kmod systemd foo2zjs
+pacman -T bash cups coreutils util-linux kmod systemd foo2zjs
 ```
 
 - If a package owns the destination, stop. This applies even when the
@@ -56,7 +56,7 @@ database, build directory and installation destinations are temporary.
 A namespace-local administrator handles only the disposable database.
 A separate unprivileged identity runs [makepkg](https://man.archlinux.org/man/makepkg.8.en)
 for source verification, generated source metadata and a clean build.
-The only provider is a metadata fixture declaring six capabilities. Local
+The only provider is a metadata fixture covering the declared dependencies. Local
 unsigned packages are accepted only inside the private lab. No artifact
 is retained for deployment.
 

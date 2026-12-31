@@ -56,6 +56,7 @@ arch = any
 provides = bash
 provides = cups
 provides = coreutils
+provides = util-linux
 provides = kmod
 provides = systemd
 provides = foo2zjs
