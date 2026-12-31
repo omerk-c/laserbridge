@@ -3,6 +3,8 @@
 Replace the hardcoded device/sysfs paths, PATH and character-device test
 with private fixtures; never invoke the production print path or real USB.
 """
+import fcntl
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -22,7 +24,8 @@ class BackendTests(unittest.TestCase):
         self.node = self.root / "dev/usb/lp0"
         self.node.parent.mkdir(parents=True)
         self.node.touch()
-        self.usb = self.root / "sys/device"
+        self.usb = self.root / "sys/devices/1-2"
+        self.locks = self.root / "locks"
         self.usb.mkdir(parents=True)
         (self.usb / "idVendor").write_text("03f0\n")
         (self.usb / "idProduct").write_text("4117\n")
@@ -33,15 +36,17 @@ class BackendTests(unittest.TestCase):
         self.log = self.root / "transfers"
         self.loaded = self.root / "loaded"
         self.env = dict(PATH="/usr/bin:/bin", MOCK_LOG=str(self.log), MOCK_LOADED=str(self.loaded),
-                        MOCK_NODE=str(self.node), MOCK_USB=str(self.usb))
+                        MOCK_NODE=str(self.node), MOCK_USB=str(self.usb), MOCK_DD_NODE=str(self.root / "destination"))
         # A fixture-only copy: redirect every hardware-specific path.
         s = BACKEND.read_text()
         for original, replacement in (
+            ('[ "$EUID" -eq 0 ]', '[ "$EUID" -ge 0 ]'),
+            ("lock_root=/run/laserbridge", f"lock_root={self.locks}"),
             ("export PATH=/usr/bin:/usr/sbin", f"export PATH={self.bin}:/usr/bin:/usr/sbin"),
             ("/usr/lib/firmware/hp/sihp1018.dl", str(self.firmware)),
             ("/dev/usb/lp*", str(self.root / "dev/usb/lp*")),
             ('[ -c "$node" ]', '[ -f "$node" ]'),
-            ('path="/sys$path"', f'path="{self.root}/sys$path"'),
+            ('path="/sys$devpath"', f'path="{self.root}/sys$devpath"'),
             ("/sys/*", str(self.root / "sys/*")),
         ):
             self.assertEqual(s.count(original), 1, "Review backend fixture isolation")
@@ -51,9 +56,13 @@ class BackendTests(unittest.TestCase):
         self.mock("modprobe", 'exit "${MOCK_MODPROBE:-0}"')
         self.mock("udevadm", '''
 if [[ -f "$MOCK_LOADED" && ${MOCK_CHANGE:-} == parent ]]; then
-    echo /other/interface
+    echo /devices/1-3/interface
+elif [[ ${MOCK_CHANGE:-} == path ]]; then
+    echo /devices/1-3/../1-2/interface
+elif [[ ${!#} == */lp1 ]]; then
+    echo /devices/1-3/interface
 else
-    echo /device/interface
+    echo /devices/1-2/interface
 fi
 ''')
         self.mock("usb_printerid", '''
@@ -63,6 +72,9 @@ if [[ -f "$MOCK_LOADED" && ${MOCK_CHANGE:-} == model ]]; then
     exit 0
 fi
 case "${MOCK_ID:-normal}" in
+  description) echo 'MDL:HP LaserJet 1018;DES:FWVER:1;';;
+  empty) echo 'MDL:HP LaserJet 1018;FWVER: ;';;
+  versions) echo 'MDL:HP LaserJet 1018;FWVER:1;FWVER:2;';;
   ieee) echo 'MFG:Fixture;MDL:HP LaserJet 1018;FWVER:1;';;
   conflict) echo 'MDL:HP LaserJet 1018;MODEL:Other;FWVER:1;';;
   suffix) echo 'MDL:HP LaserJet 10180;FWVER:1;';;
@@ -79,6 +91,7 @@ case "${MOCK_CHANGE:-}" in
   unplug) rm "$MOCK_NODE";;
   product) echo 0000 > "$MOCK_USB/idProduct";;
   interrupt) exit 1;;
+  reused) mv "$MOCK_NODE" "$MOCK_NODE.old"; touch "$MOCK_NODE";;
 esac
 ''')
         self.mock("timeout", 'shift 3; exec "$@"')
@@ -94,7 +107,12 @@ if [[ -n ${MOCK_PARTIAL:-} ]]; then
     exit 1
 fi
 src=''
-for x in "$@"; do case "$x" in if=*) src=${x#if=};; esac; done
+for x in "$@"; do
+    case "$x" in
+        if=*) src=${x#if=};;
+        of=*) printf '%s\n' "${x#of=}" > "$MOCK_DD_NODE";;
+    esac
+done
 if [[ -n "$src" ]]; then
   cat "$src" >> "$MOCK_LOG"
   if [[ "$src" == */firmware ]]; then touch "$MOCK_LOADED"; fi
@@ -160,11 +178,11 @@ fi
         self.assertFalse(self.log.exists())
 
     def test_replaced_target_after_firmware(self):
-        other = self.usb.with_name("other")
+        other = self.usb.with_name("1-3")
         other.mkdir()
         for field in ("idVendor", "idProduct"):
             (other / field).write_bytes((self.usb / field).read_bytes())
-        for change in ("model", "product", "parent", "unplug", "interrupt"):
+        for change in ("model", "product", "parent", "unplug", "interrupt", "reused"):
             with self.subTest(change=change):
                 self.loaded.unlink(missing_ok=True)
                 self.log.unlink(missing_ok=True)
@@ -231,6 +249,72 @@ exec /usr/bin/timeout "$@"
     def test_transfer_failure(self):
         self.assertEqual(self.run_job(MOCK_DD_FAIL="1").returncode, 4)
         self.assertFalse(self.log.exists())
+
+    def add_second_printer(self):
+        other_node = self.node.with_name("lp1")
+        other_node.touch()
+        other_device = self.usb.with_name("1-3")
+        other_device.mkdir()
+        for field in ("idVendor", "idProduct"):
+            (other_device / field).write_bytes((self.usb / field).read_bytes())
+        return other_node
+
+    def test_unknown_profile_and_invalid_port(self):
+        for uri in ("laserbridge:/1020", "laserbridge:/1018?port=../1-2",
+                    "laserbridge:/1018?port=1-2&port=1-3", "laserbridge://host/1018",
+                    "laserbridge:/1018?port=%31-2", ""):
+            with self.subTest(uri=uri):
+                result = self.run_job(DEVICE_URI=uri, MOCK_MODPROBE="1")
+                self.assertEqual(result.returncode, 4)
+                self.assertNotIn(b"Kernel module", result.stderr)
+                self.assertFalse(self.log.exists())
+
+    def test_unbound_ambiguity_and_bound_routing(self):
+        other_node = self.add_second_printer()
+        self.assertEqual(self.run_job().returncode, 4)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.run_job(DEVICE_URI="laserbridge:/1018?port=1-4").returncode, 6)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.run_job(DEVICE_URI="laserbridge:/1018?port=1-3").returncode, 0)
+        self.assertEqual((self.root / "destination").read_text().strip(), str(other_node))
+
+    def test_port_locks_are_shared_by_queues_but_separate_by_port(self):
+        self.add_second_printer()
+        self.locks.mkdir(mode=0o700)
+        port = self.locks / "1-2"
+        port.mkdir(mode=0o700)
+        lock = os.open(port, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.run_job(DEVICE_URI="laserbridge:/1018?port=1-2").returncode, 6)
+            self.assertFalse(self.log.exists())
+            self.assertEqual(self.run_job(DEVICE_URI="laserbridge:/1018?port=1-3").returncode, 0)
+        finally:
+            os.close(lock)
+        self.assertEqual(self.run_job(DEVICE_URI="laserbridge:/1018?port=1-2").returncode, 0)
+
+    def test_unsafe_lock_path_and_invalid_sysfs_path_refused(self):
+        self.assertEqual(self.run_job(MOCK_CHANGE="path").returncode, 6)
+        self.locks.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(self.run_job().returncode, 4)
+        self.assertFalse(self.log.exists())
+
+    def test_unsafe_firmware_and_conflicting_markers_refused(self):
+        self.firmware.chmod(0o666)
+        self.assertEqual(self.run_job(MOCK_READY="0").returncode, 4)
+        self.firmware.chmod(0o600)
+        self.assertEqual(self.run_job(MOCK_ID="versions").returncode, 4)
+        self.assertFalse(self.log.exists())
+        self.firmware.unlink()
+        self.firmware.symlink_to(self.job)
+        self.assertEqual(self.run_job(MOCK_READY="0").returncode, 4)
+        self.assertFalse(self.log.exists())
+
+    def test_empty_marker_and_description_do_not_authorize_printing(self):
+        for descriptor in ("empty", "description"):
+            self.log.unlink(missing_ok=True)
+            self.assertEqual(self.run_job(MOCK_ID=descriptor).returncode, 4)
+            self.assertEqual(self.log.read_bytes(), self.firmware.read_bytes())
 
     def test_module_failure(self):
         self.assertEqual(self.run_job(MOCK_MODPROBE="1").returncode, 4)

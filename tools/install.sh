@@ -22,7 +22,7 @@ if [[ -e $dest ]] && ! cmp -s "$base/laserbridge" "$dest" && (( ! replace )); th
   echo 'Different backend already exists. Review it before using --replace.' >&2
   exit 1
 fi
-for cmd in modprobe udevadm usb_printerid timeout dd lpinfo install; do
+for cmd in modprobe udevadm usb_printerid timeout dd flock lpinfo install; do
   command -v "$cmd" >/dev/null || { echo "Missing dependency: $cmd" >&2; exit 1; }
 done
 [[ -s /usr/lib/firmware/hp/sihp1018.dl ]] || { echo 'Missing printer-ready firmware; see README.' >&2; exit 1; }

@@ -3,7 +3,8 @@ set -u
 export LC_ALL=C
 export PATH=/usr/bin:/usr/sbin
 
-FW=/usr/lib/firmware/hp/sihp1018.dl
+lock_root=/run/laserbridge
+port_pattern='[1-9][0-9]{0,4}-[1-9][0-9]{0,2}(\.[1-9][0-9]{0,2}){0,6}'
 
 fail() {
     echo "ERROR: LaserBridge: $*" >&2
@@ -16,20 +17,37 @@ if [ "$#" -eq 0 ]; then
 fi
 
 [ "$#" -eq 5 ] || [ "$#" -eq 6 ] || exit 1
+[ "$EUID" -eq 0 ] || fail "Privileged backend required"
 
-modprobe usblp 2>/dev/null || fail "Kernel module error"
+select_profile() {
+    local uri=${DEVICE_URI-laserbridge:/1018}
+    local uri_pattern="^laserbridge:/([a-z0-9-]{1,24})(\?port=($port_pattern))?$"
+    [[ $uri =~ $uri_pattern ]] || fail "Invalid device URI"
+    port=${BASH_REMATCH[3]}
+    case ${BASH_REMATCH[1]} in
+        1018)
+            model='HP LaserJet 1018'
+            vendor=03f0
+            product=4117
+            firmware=/usr/lib/firmware/hp/sihp1018.dl
+            firmware_wait=10
+            ;;
+        *) fail "Unsupported printer profile" ;;
+    esac
+}
 
-# Keep the selected USB parent across the firmware wait. A reused device
-# node alone is insufficient evidence that the original target is present.
 usb_parent() {
-    local node=$1 path
-    [ -c "$node" ] && [ ! -L "$node" ] || return 1
-    path=$(udevadm info -q path -n "$node" 2>/dev/null) || return 1
-    path="/sys$path"
+    local node=$1 devpath path
+    [[ ${node##*/} =~ ^lp[0-9]+$ ]] && [ -c "$node" ] && [ ! -L "$node" ] || return 1
+    devpath=$(timeout -k 2s 5s udevadm info -q path -n "$node" 2>/dev/null) || return 1
+    [[ $devpath =~ ^/devices(/[a-zA-Z0-9._:@-]+)+$ &&
+       $devpath/ != */../* && $devpath/ != */./* ]] || return 1
+    path="/sys$devpath"
     while [[ "$path" == /sys/* ]]; do
         if [ -r "$path/idVendor" ] && [ -r "$path/idProduct" ]; then
-            [ "$(cat "$path/idVendor" 2>/dev/null)" = 03f0 ] &&
-                [ "$(cat "$path/idProduct" 2>/dev/null)" = 4117 ] || return 1
+            [[ ${path##*/} =~ ^$port_pattern$ ]] || return 1
+            [ "$(cat "$path/idVendor" 2>/dev/null)" = "$vendor" ] &&
+                [ "$(cat "$path/idProduct" 2>/dev/null)" = "$product" ] || return 1
             printf '%s\n' "$path"
             return 0
         fi
@@ -38,78 +56,127 @@ usb_parent() {
     return 1
 }
 
-verify_target() {
-    local current
-    current=$(usb_parent "$DEV") && [[ "$current" == "$parent" ]] \
-        || fail "USB target changed"
+find_target() {
+    local node candidate
+    dev=
+    for node in /dev/usb/lp*; do
+        candidate=$(usb_parent "$node") || continue
+        [[ -z $port || ${candidate##*/} == "$port" ]] || continue
+        [[ -z $dev ]] || fail "Multiple matching USB interfaces"
+        dev=$node
+        parent=$candidate
+    done
+    if [[ -z $dev ]]; then
+        echo "INFO: LaserBridge waiting for the selected USB printer" >&2
+        exit 6
+    fi
 }
 
-verify_model() {
-    # Accept the bare model or the IEEE 1284 model field. An unrelated
-    # description containing the model name is insufficient.
-    local field found=0
-    local key='^[[:blank:]]*(MDL|MODEL):[[:blank:]]*'
-    local model='^[[:blank:]]*HP LaserJet 1018[[:blank:]]*$'
+private_directory() {
+    local directory=$1
+    mkdir -m 700 -- "$directory" 2>/dev/null || :
+    [[ -d $directory && ! -L $directory &&
+       $(stat -c '%u:%a' -- "$directory" 2>/dev/null) == "$EUID:700" ]] \
+        || fail "Unsafe USB lock directory"
+}
+
+lock_target() {
+    local directory="$lock_root/${parent##*/}" result
+    private_directory "$lock_root"
+    private_directory "$directory"
+    # An open directory descriptor avoids creating or following a lock file.
+    { exec 9<"$directory"; } 2>/dev/null || fail "Cannot open USB lock"
+    if flock -n -E 75 9 2>/dev/null; then
+        return 0
+    else
+        result=$?
+    fi
+    if [[ $result == 75 ]]; then
+        echo "INFO: LaserBridge USB printer is busy" >&2
+        exit 6
+    fi
+    fail "Cannot acquire USB lock"
+}
+
+target_signature() {
+    # Both node and sysfs parent must be the same objects across a job.
+    stat -c '%d:%i:%t:%T' -- "$1" "$2" 2>/dev/null
+}
+
+verify_target() {
+    local current signature
+    current=$(usb_parent "$dev") && [[ $current == "$parent" ]] &&
+        signature=$(target_signature "$dev" "$current") &&
+        [[ $signature == "$identity" ]] || fail "USB target changed"
+}
+
+read_identity() {
+    local descriptor field value found=0
+    local model_key='^[[:blank:]]*(MDL|MODEL):[[:blank:]]*'
+    local firmware_key='^[[:blank:]]*FWVER:[[:blank:]]*'
+    local version_pattern='^[[:blank:]]*[[:alnum:]][[:print:]]*$'
+    local seen_version=0
+    verify_target
+    descriptor=$(timeout -k 2s 15s usb_printerid "$dev" 2>/dev/null) \
+        || fail "USB communication failed"
+    verify_target
+    firmware_ready=0
     while IFS= read -r field; do
-        if [[ "$field" =~ $key ]]; then
-            [[ "${field#*:}" =~ $model ]] || fail "Wrong printer"
+        if [[ $field =~ $model_key ]]; then
+            value=${field#*:}
+            [[ $value =~ ^[[:blank:]]*"$model"[[:blank:]]*$ ]] || fail "Wrong printer"
             found=1
-        elif [[ "$field" =~ $model ]]; then
+        elif [[ $field =~ ^[[:blank:]]*"$model"[[:blank:]]*$ ]]; then
             found=1
+        elif [[ $field =~ $firmware_key ]]; then
+            (( seen_version == 0 )) || fail "Conflicting firmware markers"
+            seen_version=1
+            if [[ ${field#*:} =~ $version_pattern ]]; then
+                firmware_ready=1
+            fi
         fi
-    done <<< "${ID//;/$'\n'}"
+    done <<< "${descriptor//;/$'\n'}"
     (( found )) || fail "Wrong printer"
 }
 
-DEV=""
-for node in /dev/usb/lp*; do
-    parent=$(usb_parent "$node") || continue
-    DEV="$node"
-    break
-done
-
-if [ -z "$DEV" ]; then
-    echo "INFO: Waiting for HP LaserJet 1018" >&2
-    exit 6
-fi
-
-ID=$(timeout -k 2s 15s usb_printerid "$DEV" 2>/dev/null) \
-    || fail "USB communication failed"
-
-verify_model
-
-if [[ "$ID" != *"FWVER:"* ]]; then
-    echo "INFO: Loading firmware" >&2
-
-    [ -s "$FW" ] || fail "Firmware missing"
+load_firmware() {
+    local metadata mode
+    [[ -s $firmware && -f $firmware && ! -L $firmware &&
+       $(realpath -e -- "$firmware" 2>/dev/null) == "$firmware" ]] \
+        || fail "Firmware missing or unsafe"
+    metadata=$(stat -c '%u:%a' -- "$firmware" 2>/dev/null) || fail "Firmware inaccessible"
+    mode=${metadata#*:}
+    [[ ${metadata%:*} == "$EUID" && $mode =~ ^[0-7]{3,4}$ ]] &&
+        (( (8#$mode & 022) == 0 )) || fail "Unsafe firmware permissions"
 
     verify_target
-    timeout -k 3s 30s dd if="$FW" of="$DEV" \
-        conv=nocreat status=none 2>/dev/null \
+    echo "INFO: LaserBridge loading firmware" >&2
+    timeout -k 3s 30s dd if="$firmware" of="$dev" \
+        iflag=nofollow conv=nocreat,nofollow status=none 2>/dev/null \
         || fail "Firmware transfer failed"
+    sleep "$firmware_wait" || fail "Firmware wait interrupted"
+    read_identity
+    (( firmware_ready )) || fail "Firmware not loaded"
+}
 
-    sleep 10 || fail "Firmware wait interrupted"
-    verify_target
-
-    ID=$(timeout -k 2s 15s usb_printerid "$DEV" 2>/dev/null) \
-        || fail "Firmware verification failed"
-
-    verify_model
-    [[ "$ID" == *"FWVER:"* ]] \
-        || fail "Firmware not loaded"
+select_profile
+timeout -k 2s 10s modprobe usblp 2>/dev/null || fail "Kernel module error"
+find_target
+identity=$(target_signature "$dev" "$parent") || fail "USB target unavailable"
+lock_target
+read_identity
+if (( ! firmware_ready )); then
+    load_firmware
 fi
 
 verify_target
 echo "INFO: LaserBridge printing" >&2
-
 if [ "$#" -eq 6 ]; then
-    timeout -k 3s 300s dd if="$6" of="$DEV" \
-        conv=nocreat status=none 2>/dev/null \
-        || fail "Print transfer failed"
+    timeout -k 3s 300s dd if="$6" of="$dev" \
+        conv=nocreat,nofollow status=none 2>/dev/null || fail "Print transfer failed"
 else
-    timeout -k 3s 300s dd of="$DEV" \
-        conv=nocreat status=none 2>/dev/null \
-        || fail "Print transfer failed"
+    timeout -k 3s 300s dd of="$dev" \
+        conv=nocreat,nofollow status=none 2>/dev/null || fail "Print transfer failed"
 fi
 
 echo "INFO: LaserBridge transfer completed" >&2
